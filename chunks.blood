@@ -1,0 +1,206 @@
+/// AOSP `ResChunk_header` framing and zero-allocation chunk iteration.
+///
+/// Every binary resource document (`AXML` and `resources.arsc`) is a tree of
+/// little-endian length-prefixed `ResChunk_header` blocks:
+/// - `type` (`u16`): chunk identifier (`0x0000`..`0x0206`)
+/// - `header_size` (`u16`): byte length of this chunk's own header (`>= 8`)
+/// - `size` (`u32`): total byte length of the chunk including header and body (`>= header_size`)
+namespace android_abxml
+
+/// Typed discriminant of `ResChunk_header.type`.
+@derive(Copy, Eq, Show)
+pub enum ChunkType {
+    Null,
+    StringPool,
+    Table,
+    Xml,
+    XmlStartNamespace,
+    XmlEndNamespace,
+    XmlStartElement,
+    XmlEndElement,
+    XmlCdata,
+    XmlLastChunk,
+    XmlResourceMap,
+    TablePackage,
+    TableType,
+    TableTypeSpec,
+    TableLibrary,
+    TableOverlayable,
+    TableOverlayablePolicy,
+    TableStagedAlias,
+    Unknown(u16),
+}
+
+/// Convert raw `ResChunk_header.type` (`u16`) to `ChunkType`.
+@inline(always)
+pub fn ChunkType.from_u16(raw: u16) -> ChunkType {
+    match raw {
+        0x0000u16 => .Null,
+        0x0001u16 => .StringPool,
+        0x0002u16 => .Table,
+        0x0003u16 => .Xml,
+        0x0100u16 => .XmlStartNamespace,
+        0x0101u16 => .XmlEndNamespace,
+        0x0102u16 => .XmlStartElement,
+        0x0103u16 => .XmlEndElement,
+        0x0104u16 => .XmlCdata,
+        0x017Fu16 => .XmlLastChunk,
+        0x0180u16 => .XmlResourceMap,
+        0x0200u16 => .TablePackage,
+        0x0201u16 => .TableType,
+        0x0202u16 => .TableTypeSpec,
+        0x0203u16 => .TableLibrary,
+        0x0204u16 => .TableOverlayable,
+        0x0205u16 => .TableOverlayablePolicy,
+        0x0206u16 => .TableStagedAlias,
+        other => .Unknown(other),
+    }
+}
+
+/// Convert `ChunkType` back to its wire `u16`.
+@inline(always)
+pub fn ChunkType.to_u16(ct: ChunkType) -> u16 {
+    match ct {
+        .Null => RES_NULL_TYPE,
+        .StringPool => RES_STRING_POOL_TYPE,
+        .Table => RES_TABLE_TYPE,
+        .Xml => RES_XML_TYPE,
+        .XmlStartNamespace => RES_XML_START_NAMESPACE_TYPE,
+        .XmlEndNamespace => RES_XML_END_NAMESPACE_TYPE,
+        .XmlStartElement => RES_XML_START_ELEMENT_TYPE,
+        .XmlEndElement => RES_XML_END_ELEMENT_TYPE,
+        .XmlCdata => RES_XML_CDATA_TYPE,
+        .XmlLastChunk => RES_XML_LAST_CHUNK_TYPE,
+        .XmlResourceMap => RES_XML_RESOURCE_MAP_TYPE,
+        .TablePackage => RES_TABLE_PACKAGE_TYPE,
+        .TableType => RES_TABLE_TYPE_TYPE,
+        .TableTypeSpec => RES_TABLE_TYPE_SPEC_TYPE,
+        .TableLibrary => RES_TABLE_LIBRARY_TYPE,
+        .TableOverlayable => RES_TABLE_OVERLAYABLE_TYPE,
+        .TableOverlayablePolicy => RES_TABLE_OVERLAYABLE_POLICY_TYPE,
+        .TableStagedAlias => RES_TABLE_STAGED_ALIAS_TYPE,
+        .Unknown(raw) => raw,
+    }
+}
+
+/// Decoded 8-byte `ResChunk_header`.
+@derive(Copy, Eq, Show)
+pub struct ResChunkHeader {
+    /// Raw `u16` chunk type code (`0x0000`..`0x0206`).
+    pub chunk_type: u16
+    /// Size of the chunk's header in bytes (`>= 8`).
+    pub header_size: u16
+    /// Total byte size of the chunk including header and body (`>= header_size`).
+    pub size: u32
+}
+
+/// Parse and validate a `ResChunk_header` at `offset` within a container ending at `limit`.
+///
+/// Enforces:
+/// - at least 8 bytes available at `offset`
+/// - `header_size >= 8`
+/// - `size >= header_size`
+/// - `offset + size <= limit` (overflow-safe)
+@inline(always)
+pub fn ResChunkHeader.parse_bounded(data: [u8], offset: u64, limit: u64) -> ResChunkHeader fails { AbxmlError } {
+    let bound: u64 = if limit <= data.len() { limit } else { data.len() }
+    check_bounds(bound, offset, 8u64)?
+    let chunk_type: u16 = load_u16_le(data, offset)
+    let header_size: u16 = load_u16_le(data, offset + 2u64)
+    let size: u32 = load_u32_le(data, offset + 4u64)
+    let hs64: u64 = header_size.to_u64()
+    let sz64: u64 = size.to_u64()
+    if hs64 < 8u64 || sz64 < hs64 || sz64 > bound - offset {
+        fail .InvalidChunkHeader { offset, chunk_type, header_size, size }
+    }
+    ResChunkHeader { chunk_type, header_size, size }
+}
+
+/// Parse and validate a `ResChunk_header` at `offset` bounded by `data.len()`.
+@inline(always)
+pub fn ResChunkHeader.parse(data: [u8], offset: u64) -> ResChunkHeader fails { AbxmlError } {
+    ResChunkHeader.parse_bounded(data, offset, data.len())?
+}
+
+/// Typed chunk discriminant.
+@inline(always)
+pub fn ResChunkHeader.kind(h: ResChunkHeader) -> ChunkType {
+    ChunkType.from_u16(h.chunk_type)
+}
+
+/// Number of payload bytes following `header_size`.
+@inline(always)
+pub fn ResChunkHeader.body_size(h: ResChunkHeader) -> u64 {
+    h.size.to_u64() - h.header_size.to_u64()
+}
+
+/// Located chunk span inside a parent buffer.
+@derive(Copy, Eq, Show)
+pub struct ChunkSpan {
+    pub header: ResChunkHeader
+    /// Byte offset where this chunk starts in the root buffer.
+    pub start: u64
+    /// Byte offset where this chunk's payload begins (`start + header.header_size`).
+    pub body_start: u64
+    /// Exclusive byte offset where this chunk ends (`start + header.size`).
+    pub end: u64
+}
+
+/// Zero-allocation slice of this chunk's full bytes (header + payload).
+@inline(always)
+pub fn ChunkSpan.bytes(span: ChunkSpan, data: [u8]) -> [u8] {
+    data[span.start..span.end]
+}
+
+/// Zero-allocation slice of this chunk's payload bytes (`[body_start..end)`).
+@inline(always)
+pub fn ChunkSpan.body(span: ChunkSpan, data: [u8]) -> [u8] {
+    data[span.body_start..span.end]
+}
+
+/// Zero-allocation streaming iterator over sibling `ResChunk_header` blocks in `[pos, end)`.
+///
+/// Guarantees monotonic forward progress (`size >= header_size >= 8`) so malformed inputs
+/// can never loop infinitely.
+@derive(Copy)
+pub struct ChunkIter {
+    priv data: [u8]
+    priv pos: u64
+    priv end: u64
+}
+
+/// Create a `ChunkIter` spanning `data[start..end]`.
+@inline(always)
+pub fn ChunkIter.new(data: [u8], start: u64, end: u64) -> ChunkIter {
+    let clamped_end: u64 = if end <= data.len() { end } else { data.len() }
+    let clamped_start: u64 = if start <= clamped_end { start } else { clamped_end }
+    ChunkIter { data, pos: clamped_start, end: clamped_end }
+}
+
+/// Current byte cursor position of the iterator.
+@inline(always)
+pub fn ChunkIter.position(it: ChunkIter) -> u64 {
+    it.pos
+}
+
+/// Remaining unread bytes in the container.
+@inline(always)
+pub fn ChunkIter.remaining_bytes(it: ChunkIter) -> u64 {
+    if it.end >= it.pos { it.end - it.pos } else { 0u64 }
+}
+
+/// Yield the next validated `ChunkSpan`, advancing `pos` by `header.size`.
+///
+/// Returns `.None` when `pos == end`. Fails with `AbxmlError.Truncated` or
+/// `AbxmlError.InvalidChunkHeader` if trailing bytes cannot form a valid chunk.
+pub fn ChunkIter.next(mut it: ChunkIter) -> Option<ChunkSpan> fails { AbxmlError } {
+    if it.pos >= it.end {
+        return .None
+    }
+    let start: u64 = it.pos
+    let header: ResChunkHeader = ResChunkHeader.parse_bounded(it.data, start, it.end)?
+    let body_start: u64 = start + header.header_size.to_u64()
+    let chunk_end: u64 = start + header.size.to_u64()
+    it.pos = chunk_end
+    .Some(ChunkSpan { header, start, body_start, end: chunk_end })
+}

@@ -1,0 +1,759 @@
+/// Core constants, error types, little-endian byte readers, and AOSP `Res_value`
+/// typed value decoding/formatting for Android Binary XML (`AXML`) and
+/// Compiled Resource Tables (`resources.arsc`).
+namespace android_abxml
+
+// ---------------------------------------------------------------------------
+// Fundamental AOSP ResourceTypes.h Constants
+// ---------------------------------------------------------------------------
+
+/// Sentinel index (`0xFFFFFFFF`) indicating an absent string, namespace, or comment reference.
+pub const NO_INDEX: u32 = 0xFFFF_FFFFu32
+
+/// Sentinel entry offset (`0xFFFFFFFF`) indicating `ResTable_type::NO_ENTRY` (32-bit offsets).
+pub const NO_ENTRY: u32 = 0xFFFF_FFFFu32
+
+/// Sentinel entry offset (`0xFFFF`) indicating `ResTable_type::NO_ENTRY` (16-bit shifted offsets).
+pub const NO_ENTRY16: u16 = 0xFFFFu16
+
+/// Standard Android XML schema namespace URI.
+pub const ANDROID_NAMESPACE_URI: str = "http://schemas.android.com/apk/res/android"
+
+/// Standard size of a `ResChunk_header` in bytes.
+pub const CHUNK_HEADER_SIZE: u16 = 8u16
+
+/// Standard size of a `ResStringPool_header` in bytes.
+pub const STRING_POOL_HEADER_SIZE: u16 = 28u16
+
+/// Standard size of an XML node header (`ResXMLTree_node`) in bytes.
+pub const XML_NODE_HEADER_SIZE: u16 = 16u16
+
+/// Standard size of a `ResXMLTree_attribute` entry in bytes (`0x14` = 20).
+pub const XML_ATTR_SIZE: u16 = 20u16
+
+/// Standard size of a `Res_value` structure in bytes.
+pub const RES_VALUE_SIZE: u16 = 8u16
+
+/// Maximum recursive reference resolution depth when following `TYPE_REFERENCE` chains in ARSC.
+pub const MAX_REF_DEPTH: u32 = 16u32
+
+/// Maximum XML element nesting depth allowed by `axml_to_xml`.
+pub const MAX_XML_DEPTH: u64 = 256u64
+
+// ---------------------------------------------------------------------------
+// ResChunk_header.type constants (AOSP ResourceTypes.h)
+// ---------------------------------------------------------------------------
+
+pub const RES_NULL_TYPE: u16 = 0x0000u16
+pub const RES_STRING_POOL_TYPE: u16 = 0x0001u16
+pub const RES_TABLE_TYPE: u16 = 0x0002u16
+pub const RES_XML_TYPE: u16 = 0x0003u16
+
+pub const RES_XML_FIRST_CHUNK_TYPE: u16 = 0x0100u16
+pub const RES_XML_START_NAMESPACE_TYPE: u16 = 0x0100u16
+pub const RES_XML_END_NAMESPACE_TYPE: u16 = 0x0101u16
+pub const RES_XML_START_ELEMENT_TYPE: u16 = 0x0102u16
+pub const RES_XML_END_ELEMENT_TYPE: u16 = 0x0103u16
+pub const RES_XML_CDATA_TYPE: u16 = 0x0104u16
+pub const RES_XML_LAST_CHUNK_TYPE: u16 = 0x017Fu16
+pub const RES_XML_RESOURCE_MAP_TYPE: u16 = 0x0180u16
+
+pub const RES_TABLE_PACKAGE_TYPE: u16 = 0x0200u16
+pub const RES_TABLE_TYPE_TYPE: u16 = 0x0201u16
+pub const RES_TABLE_TYPE_SPEC_TYPE: u16 = 0x0202u16
+pub const RES_TABLE_LIBRARY_TYPE: u16 = 0x0203u16
+pub const RES_TABLE_OVERLAYABLE_TYPE: u16 = 0x0204u16
+pub const RES_TABLE_OVERLAYABLE_POLICY_TYPE: u16 = 0x0205u16
+pub const RES_TABLE_STAGED_ALIAS_TYPE: u16 = 0x0206u16
+
+// ---------------------------------------------------------------------------
+// Res_value.dataType constants (AOSP ResourceTypes.h)
+// ---------------------------------------------------------------------------
+
+pub const TYPE_NULL: u8 = 0x00u8
+pub const TYPE_REFERENCE: u8 = 0x01u8
+pub const TYPE_ATTRIBUTE: u8 = 0x02u8
+pub const TYPE_STRING: u8 = 0x03u8
+pub const TYPE_FLOAT: u8 = 0x04u8
+pub const TYPE_DIMENSION: u8 = 0x05u8
+pub const TYPE_FRACTION: u8 = 0x06u8
+pub const TYPE_DYNAMIC_REFERENCE: u8 = 0x07u8
+pub const TYPE_DYNAMIC_ATTRIBUTE: u8 = 0x08u8
+
+pub const TYPE_FIRST_INT: u8 = 0x10u8
+pub const TYPE_INT_DEC: u8 = 0x10u8
+pub const TYPE_INT_HEX: u8 = 0x11u8
+pub const TYPE_INT_BOOLEAN: u8 = 0x12u8
+
+pub const TYPE_FIRST_COLOR_INT: u8 = 0x1Cu8
+pub const TYPE_INT_COLOR_ARGB8: u8 = 0x1Cu8
+pub const TYPE_INT_COLOR_RGB8: u8 = 0x1Du8
+pub const TYPE_INT_COLOR_ARGB4: u8 = 0x1Eu8
+pub const TYPE_INT_COLOR_RGB4: u8 = 0x1Fu8
+pub const TYPE_LAST_COLOR_INT: u8 = 0x1Fu8
+pub const TYPE_LAST_INT: u8 = 0x1Fu8
+
+/// `TYPE_NULL` sub-values (`data` field).
+pub const DATA_NULL_UNDEFINED: u32 = 0u32
+pub const DATA_NULL_EMPTY: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// Complex number bitfield constants (Dimensions & Fractions)
+// ---------------------------------------------------------------------------
+
+pub const COMPLEX_UNIT_SHIFT: u32 = 0u32
+pub const COMPLEX_UNIT_MASK: u32 = 0x0Fu32
+
+pub const COMPLEX_UNIT_PX: u8 = 0u8
+pub const COMPLEX_UNIT_DIP: u8 = 1u8
+pub const COMPLEX_UNIT_SP: u8 = 2u8
+pub const COMPLEX_UNIT_PT: u8 = 3u8
+pub const COMPLEX_UNIT_IN: u8 = 4u8
+pub const COMPLEX_UNIT_MM: u8 = 5u8
+
+pub const COMPLEX_UNIT_FRACTION: u8 = 0u8
+pub const COMPLEX_UNIT_FRACTION_PARENT: u8 = 1u8
+
+pub const COMPLEX_RADIX_SHIFT: u32 = 4u32
+pub const COMPLEX_RADIX_MASK: u32 = 0x03u32
+pub const COMPLEX_RADIX_23P0: u8 = 0u8
+pub const COMPLEX_RADIX_16P7: u8 = 1u8
+pub const COMPLEX_RADIX_8P15: u8 = 2u8
+pub const COMPLEX_RADIX_0P23: u8 = 3u8
+
+pub const COMPLEX_MANTISSA_SHIFT: u32 = 8u32
+pub const COMPLEX_MANTISSA_MASK: u32 = 0x00FF_FFFFu32
+
+// ---------------------------------------------------------------------------
+// Allocation-free Error Type
+// ---------------------------------------------------------------------------
+
+/// Errors produced by `android_abxml` binary decoders, resolvers, and writers.
+///
+/// Every variant is plain `@derive(Copy, Eq, Show)` data (zero heap allocation on error paths).
+@derive(Copy, Eq, Show)
+pub enum AbxmlError {
+    /// Input buffer ended before `needed` bytes could be read at `offset`.
+    Truncated { offset: u64, needed: u64, available: u64 },
+    /// A chunk header had `header_size < 8`, `size < header_size`, or extended past container bounds.
+    InvalidChunkHeader { offset: u64, chunk_type: u16, header_size: u16, size: u32 },
+    /// Expected a specific top-level or nested chunk type (e.g. `0x0003` for AXML, `0x0002` for ARSC).
+    UnexpectedChunkType { expected: u16, found: u16, offset: u64 },
+    /// String pool header, offset table, or style table was malformed or out of bounds.
+    InvalidStringPool { offset: u64 },
+    /// String or style index exceeded pool count.
+    StringIndexOutOfBounds { index: u32, count: u32 },
+    /// UTF-8 or UTF-16LE string payload contained invalid encoding or unpaired surrogates.
+    InvalidUtfEncoding { offset: u64 },
+    /// Provided stack output buffer was too small to hold the decoded bytes.
+    BufferTooSmall { needed: u64, capacity: u64 },
+    /// XML resource map chunk was malformed or not 4-byte aligned.
+    InvalidResourceMap { offset: u64 },
+    /// XML node (`StartElement`, `EndElement`, `StartNamespace`, `EndNamespace`, `CData`) was malformed.
+    InvalidXmlNode { offset: u64, chunk_type: u16 },
+    /// XML element nesting exceeded `MAX_XML_DEPTH` or closed an unmatched element.
+    InvalidXmlStructure { depth: u64 },
+    /// AXML document did not contain a required string pool chunk.
+    MissingStringPool,
+    /// ARSC package chunk header or inner string pool offsets were invalid.
+    InvalidPackage { offset: u64 },
+    /// ARSC `ResTable_typeSpec` or `ResTable_type` chunk was invalid.
+    InvalidTypeChunk { offset: u64, type_id: u8 },
+    /// ARSC `ResTable_entry` or `ResTable_map_entry` was out of bounds or malformed.
+    InvalidEntry { offset: u64, entry_id: u16 },
+    /// ARSC `ResTable_config` size was smaller than minimum (4 bytes) or past chunk header.
+    InvalidConfig { offset: u64, size: u32 },
+    /// Complex dimension or fraction had an out-of-range unit nibble.
+    InvalidComplexUnit { unit: u8 },
+    /// Writer input violated format invariants (e.g. empty type name, invalid ID, too many items).
+    InvalidWriterInput,
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy Byte Range & Primitive Readers
+// ---------------------------------------------------------------------------
+
+/// Contiguous byte range `[start, end)` within an input buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64
+    pub end: u64
+}
+
+@inline(always)
+pub fn ByteRange.new(start: u64, end: u64) -> ByteRange {
+    ByteRange { start, end }
+}
+
+@inline(always)
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end >= r.start { r.end - r.start } else { 0u64 }
+}
+
+@inline(always)
+pub fn ByteRange.is_empty(r: ByteRange) -> bool {
+    r.end <= r.start
+}
+
+/// Check that `[offset, offset + needed)` lies completely inside `total_len` (overflow-safe).
+@inline(always)
+pub fn check_bounds(total_len: u64, offset: u64, needed: u64) fails { AbxmlError } {
+    if offset > total_len || needed > total_len - offset {
+        let avail: u64 = if offset <= total_len { total_len - offset } else { 0u64 }
+        fail .Truncated { offset, needed, available: avail }
+    }
+}
+
+/// Read one `u8` with bounds checking.
+@inline(always)
+pub fn read_u8(data: [u8], offset: u64) -> u8 fails { AbxmlError } {
+    check_bounds(data.len(), offset, 1u64)?
+    data[offset]
+}
+
+/// Read one little-endian `u16` with bounds checking.
+@inline(always)
+pub fn read_u16_le(data: [u8], offset: u64) -> u16 fails { AbxmlError } {
+    check_bounds(data.len(), offset, 2u64)?
+    data[offset].to_u16() | (data[offset + 1u64].to_u16() << 8u16)
+}
+
+/// Read one little-endian `u32` with bounds checking.
+@inline(always)
+pub fn read_u32_le(data: [u8], offset: u64) -> u32 fails { AbxmlError } {
+    check_bounds(data.len(), offset, 4u64)?
+    data[offset].to_u32()
+        | (data[offset + 1u64].to_u32() << 8u32)
+        | (data[offset + 2u64].to_u32() << 16u32)
+        | (data[offset + 3u64].to_u32() << 24u32)
+}
+
+/// Load a little-endian `u16` at an already-verified offset.
+@inline(always)
+pub fn load_u16_le(data: [u8], offset: u64) -> u16 {
+    data[offset].to_u16() | (data[offset + 1u64].to_u16() << 8u16)
+}
+
+/// Load a little-endian `u32` at an already-verified offset.
+@inline(always)
+pub fn load_u32_le(data: [u8], offset: u64) -> u32 {
+    data[offset].to_u32()
+        | (data[offset + 1u64].to_u32() << 8u32)
+        | (data[offset + 2u64].to_u32() << 16u32)
+        | (data[offset + 3u64].to_u32() << 24u32)
+}
+
+// ---------------------------------------------------------------------------
+// Typed Resource Value (`Res_value`)
+// ---------------------------------------------------------------------------
+
+/// Decoded discriminant of `Res_value.dataType`.
+@derive(Copy, Eq, Show)
+pub enum ResValueType {
+    Null,
+    Reference,
+    Attribute,
+    String,
+    Float,
+    Dimension,
+    Fraction,
+    DynamicReference,
+    DynamicAttribute,
+    IntDec,
+    IntHex,
+    IntBoolean,
+    IntColorArgb8,
+    IntColorRgb8,
+    IntColorArgb4,
+    IntColorRgb4,
+    Unknown(u8),
+}
+
+/// Convert raw `Res_value.dataType` byte into a `ResValueType`.
+@inline(always)
+pub fn ResValueType.from_u8(raw: u8) -> ResValueType {
+    match raw {
+        0x00u8 => .Null,
+        0x01u8 => .Reference,
+        0x02u8 => .Attribute,
+        0x03u8 => .String,
+        0x04u8 => .Float,
+        0x05u8 => .Dimension,
+        0x06u8 => .Fraction,
+        0x07u8 => .DynamicReference,
+        0x08u8 => .DynamicAttribute,
+        0x10u8 => .IntDec,
+        0x11u8 => .IntHex,
+        0x12u8 => .IntBoolean,
+        0x1Cu8 => .IntColorArgb8,
+        0x1Du8 => .IntColorRgb8,
+        0x1Eu8 => .IntColorArgb4,
+        0x1Fu8 => .IntColorRgb4,
+        other => .Unknown(other),
+    }
+}
+
+/// Convert `ResValueType` back to its wire byte.
+@inline(always)
+pub fn ResValueType.to_u8(vt: ResValueType) -> u8 {
+    match vt {
+        .Null => TYPE_NULL,
+        .Reference => TYPE_REFERENCE,
+        .Attribute => TYPE_ATTRIBUTE,
+        .String => TYPE_STRING,
+        .Float => TYPE_FLOAT,
+        .Dimension => TYPE_DIMENSION,
+        .Fraction => TYPE_FRACTION,
+        .DynamicReference => TYPE_DYNAMIC_REFERENCE,
+        .DynamicAttribute => TYPE_DYNAMIC_ATTRIBUTE,
+        .IntDec => TYPE_INT_DEC,
+        .IntHex => TYPE_INT_HEX,
+        .IntBoolean => TYPE_INT_BOOLEAN,
+        .IntColorArgb8 => TYPE_INT_COLOR_ARGB8,
+        .IntColorRgb8 => TYPE_INT_COLOR_RGB8,
+        .IntColorArgb4 => TYPE_INT_COLOR_ARGB4,
+        .IntColorRgb4 => TYPE_INT_COLOR_RGB4,
+        .Unknown(b) => b,
+    }
+}
+
+/// Dimension unit encoded in bits `[3:0]` of a `TYPE_DIMENSION` complex value.
+@derive(Copy, Eq, Show)
+pub enum DimensionUnit {
+    Px,
+    Dip,
+    Sp,
+    Pt,
+    In,
+    Mm,
+}
+
+/// Parse a `DimensionUnit` from the low nibble of a complex value.
+pub fn DimensionUnit.from_u8(u: u8) -> DimensionUnit fails { AbxmlError } {
+    match u & 0x0Fu8 {
+        0u8 => .Px,
+        1u8 => .Dip,
+        2u8 => .Sp,
+        3u8 => .Pt,
+        4u8 => .In,
+        5u8 => .Mm,
+        other => fail .InvalidComplexUnit { unit: other },
+    }
+}
+
+/// Canonical AOSP suffix string (`"px"`, `"dip"`, `"sp"`, `"pt"`, `"in"`, `"mm"`).
+pub fn DimensionUnit.suffix(u: DimensionUnit) -> str {
+    match u {
+        .Px => "px",
+        .Dip => "dip",
+        .Sp => "sp",
+        .Pt => "pt",
+        .In => "in",
+        .Mm => "mm",
+    }
+}
+
+/// Fraction unit encoded in bits `[3:0]` of a `TYPE_FRACTION` complex value.
+@derive(Copy, Eq, Show)
+pub enum FractionUnit {
+    Base,
+    Parent,
+}
+
+/// Parse a `FractionUnit` from the low nibble of a complex value.
+pub fn FractionUnit.from_u8(u: u8) -> FractionUnit fails { AbxmlError } {
+    match u & 0x0Fu8 {
+        0u8 => .Base,
+        1u8 => .Parent,
+        other => fail .InvalidComplexUnit { unit: other },
+    }
+}
+
+/// Canonical AOSP suffix string (`"%"` or `"%p"`).
+pub fn FractionUnit.suffix(u: FractionUnit) -> str {
+    match u {
+        .Base => "%",
+        .Parent => "%p",
+    }
+}
+
+/// Decoded AOSP fixed-point complex value (`TYPE_DIMENSION` or `TYPE_FRACTION`).
+///
+/// Layout (32-bit little-endian):
+/// - bits `[31:8]`: signed 24-bit mantissa (two's complement)
+/// - bits `[5:4]`: radix (`0 = 23p0`, `1 = 16p7`, `2 = 8p15`, `3 = 0p23`)
+/// - bits `[3:0]`: unit index (`0..5` for dimension, `0..1` for fraction)
+@derive(Copy, Eq, Show)
+pub struct ComplexValue {
+    /// Signed 24-bit mantissa (`-8_388_608 ..= 8_388_607`).
+    pub mantissa: i32
+    /// Radix selector (`0..=3`).
+    pub radix: u8
+    /// Unit nibble (`0..=15`).
+    pub unit: u8
+}
+
+/// Decode the bitfields of a 32-bit AOSP complex number.
+@inline(always)
+@overflow(wrap)
+pub fn ComplexValue.decode(raw: u32) -> ComplexValue {
+    // Arithmetic shift right by 8 preserves sign of bits [31:8].
+    let signed_raw: i32 = raw.to_i32()
+    let mantissa: i32 = signed_raw >> 8i32
+    let radix: u8 = ((raw >> 4u32) & 0x03u32).to_u8()
+    let unit: u8 = (raw & 0x0Fu32).to_u8()
+    ComplexValue { mantissa, radix, unit }
+}
+
+/// Convert a decoded `ComplexValue` to `f64` using exact IEEE-754 power-of-two scaling.
+///
+/// Matches AOSP `TypedValue.complexToFloat`:
+/// - `radix 0` (`23p0`): `mantissa * 1.0`
+/// - `radix 1` (`16p7`): `mantissa / 128.0`
+/// - `radix 2` (`8p15`): `mantissa / 32768.0`
+/// - `radix 3` (`0p23`): `mantissa / 8388608.0`
+pub fn ComplexValue.to_f64(cv: ComplexValue) -> f64 {
+    let m: f64 = cv.mantissa.to_f64()
+    match cv.radix {
+        0u8 => m,
+        1u8 => m * 0.0078125f64,
+        2u8 => m * 0.000030517578125f64,
+        _ => m * 0.00000011920928955078125f64,
+    }
+}
+
+/// Encode a signed 24-bit mantissa, radix (`0..=3`), and unit (`0..=15`) into a 32-bit AOSP complex word.
+@inline(always)
+@overflow(wrap)
+pub fn complex_encode(mantissa: i32, radix: u8, unit: u8) -> u32 {
+    let m_bits: u32 = (mantissa.to_u32() & 0x00FF_FFFFu32) << 8u32
+    let r_bits: u32 = (radix.to_u32() & 0x03u32) << 4u32
+    let u_bits: u32 = unit.to_u32() & 0x0Fu32
+    m_bits | r_bits | u_bits
+}
+
+/// AOSP `Res_value` (8 bytes on the wire: `size: u16`, `res0: u8`, `dataType: u8`, `data: u32`).
+@derive(Copy, Eq, Show)
+pub struct ResValue {
+    pub size: u16
+    pub res0: u8
+    pub value_type: u8
+    pub data: u32
+}
+
+/// Construct a canonical 8-byte `ResValue`.
+@inline(always)
+pub fn ResValue.new(value_type: u8, data: u32) -> ResValue {
+    ResValue { size: RES_VALUE_SIZE, res0: 0u8, value_type, data }
+}
+
+/// Convenience constructors for common `ResValue` variants.
+@inline(always)
+pub fn ResValue.null_undefined() -> ResValue { ResValue.new(TYPE_NULL, DATA_NULL_UNDEFINED) }
+@inline(always)
+pub fn ResValue.null_empty() -> ResValue { ResValue.new(TYPE_NULL, DATA_NULL_EMPTY) }
+@inline(always)
+pub fn ResValue.reference(res_id: u32) -> ResValue { ResValue.new(TYPE_REFERENCE, res_id) }
+@inline(always)
+pub fn ResValue.attribute(res_id: u32) -> ResValue { ResValue.new(TYPE_ATTRIBUTE, res_id) }
+@inline(always)
+pub fn ResValue.string_ref(pool_idx: u32) -> ResValue { ResValue.new(TYPE_STRING, pool_idx) }
+@inline(always)
+pub fn ResValue.float_val(v: f32) -> ResValue { ResValue.new(TYPE_FLOAT, v.to_bits()) }
+@inline(always)
+pub fn ResValue.dimension(complex_raw: u32) -> ResValue { ResValue.new(TYPE_DIMENSION, complex_raw) }
+@inline(always)
+pub fn ResValue.fraction(complex_raw: u32) -> ResValue { ResValue.new(TYPE_FRACTION, complex_raw) }
+@inline(always)
+pub fn ResValue.int_dec(v: i32) -> ResValue { ResValue.new(TYPE_INT_DEC, v.to_u32()) }
+@inline(always)
+pub fn ResValue.int_hex(v: u32) -> ResValue { ResValue.new(TYPE_INT_HEX, v) }
+@inline(always)
+pub fn ResValue.boolean(v: bool) -> ResValue {
+    ResValue.new(TYPE_INT_BOOLEAN, if v { 0xFFFF_FFFFu32 } else { 0u32 })
+}
+@inline(always)
+pub fn ResValue.color_argb8(argb: u32) -> ResValue { ResValue.new(TYPE_INT_COLOR_ARGB8, argb) }
+@inline(always)
+pub fn ResValue.color_rgb8(rgb: u32) -> ResValue { ResValue.new(TYPE_INT_COLOR_RGB8, rgb) }
+@inline(always)
+pub fn ResValue.color_argb4(argb: u32) -> ResValue { ResValue.new(TYPE_INT_COLOR_ARGB4, argb) }
+@inline(always)
+pub fn ResValue.color_rgb4(rgb: u32) -> ResValue { ResValue.new(TYPE_INT_COLOR_RGB4, rgb) }
+
+/// Parse an 8-byte `Res_value` at `offset`.
+@inline(always)
+pub fn ResValue.parse(data: [u8], offset: u64) -> ResValue fails { AbxmlError } {
+    check_bounds(data.len(), offset, 8u64)?
+    let size: u16 = load_u16_le(data, offset)
+    let res0: u8 = data[offset + 2u64]
+    let value_type: u8 = data[offset + 3u64]
+    let val_data: u32 = load_u32_le(data, offset + 4u64)
+    ResValue { size, res0, value_type, data: val_data }
+}
+
+/// Typed kind discriminant of this `ResValue`.
+@inline(always)
+pub fn ResValue.kind(v: ResValue) -> ResValueType {
+    ResValueType.from_u8(v.value_type)
+}
+
+/// Interpret `data` as signed 32-bit integer (`TYPE_INT_DEC`).
+@inline(always)
+pub fn ResValue.as_i32(v: ResValue) -> i32 {
+    v.data.to_i32()
+}
+
+/// Interpret `data` as boolean (`TYPE_INT_BOOLEAN`: non-zero is `true`).
+@inline(always)
+pub fn ResValue.as_bool(v: ResValue) -> bool {
+    v.data != 0u32
+}
+
+/// Interpret `data` as IEEE-754 `f32` (`TYPE_FLOAT`).
+@inline(always)
+pub fn ResValue.as_f32(v: ResValue) -> f32 {
+    std.f32.from_bits(v.data)
+}
+
+/// Interpret `data` as a `ComplexValue` (`TYPE_DIMENSION` or `TYPE_FRACTION`).
+@inline(always)
+pub fn ResValue.as_complex(v: ResValue) -> ComplexValue {
+    ComplexValue.decode(v.data)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Stack Formatting Helpers
+// ---------------------------------------------------------------------------
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+/// Copy `src` bytes into `out[pos..]`, returning the new cursor position.
+@inline(always)
+pub fn buf_write_bytes(mut out: [u8], pos: u64, src: [u8]) -> u64 fails { AbxmlError } {
+    let n: u64 = src.len()
+    if pos > out.len() || n > out.len() - pos {
+        fail .BufferTooSmall { needed: pos + n, capacity: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out[pos + i] = src[i]
+        i += 1u64
+    }
+    pos + n
+}
+
+/// Write one ASCII byte into `out[pos..]`.
+@inline(always)
+pub fn buf_write_byte(mut out: [u8], pos: u64, b: u8) -> u64 fails { AbxmlError } {
+    if pos >= out.len() {
+        fail .BufferTooSmall { needed: pos + 1u64, capacity: out.len() }
+    }
+    out[pos] = b
+    pos + 1u64
+}
+
+/// Copy `src` string bytes into `out[pos..]`, returning the new cursor position (0 heap allocations).
+@inline(always)
+pub fn buf_write_str(mut out: [u8], pos: u64, s: str) -> u64 fails { AbxmlError } {
+    let n: u64 = s.len()
+    if pos > out.len() || n > out.len() - pos {
+        fail .BufferTooSmall { needed: pos + n, capacity: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < n {
+        out[pos + i] = s.byte(i)
+        i += 1u64
+    }
+    pos + n
+}
+
+/// Write an 8-character lowercase hex `u32` into `out[pos..]` (zero allocations).
+pub fn buf_write_hex32(mut out: [u8], pos: u64, v: u32) -> u64 fails { AbxmlError } {
+    if pos > out.len() || 8u64 > out.len() - pos {
+        fail .BufferTooSmall { needed: pos + 8u64, capacity: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u32 = ((7u64 - i) * 4u64).to_u32()
+        let nib: u64 = ((v >> shift) & 0x0Fu32).to_u64()
+        out[pos + i] = HEX_LOWER[nib]
+        i += 1u64
+    }
+    pos + 8u64
+}
+
+/// Write a `u64` in decimal ASCII into `out[pos..]` (zero allocations).
+pub fn buf_write_u64_dec(mut out: [u8], pos: u64, v0: u64) -> u64 fails { AbxmlError } {
+    let tmp: [u8; 20] = [0u8; 20]
+    let len: u64 = 0u64
+    let v: u64 = v0
+    if v == 0u64 {
+        return buf_write_byte(mut out, pos, '0')?
+    }
+    while v > 0u64 {
+        let digit: u8 = (v % 10u64).to_u8() + '0'
+        tmp[len] = digit
+        len += 1u64
+        v = v / 10u64
+    }
+    if pos > out.len() || len > out.len() - pos {
+        fail .BufferTooSmall { needed: pos + len, capacity: out.len() }
+    }
+    let i: u64 = 0u64
+    while i < len {
+        out[pos + i] = tmp[len - 1u64 - i]
+        i += 1u64
+    }
+    pos + len
+}
+
+/// Write a signed `i32` in decimal ASCII into `out[pos..]` (zero allocations).
+pub fn buf_write_i32_dec(mut out: [u8], pos: u64, v: i32) -> u64 fails { AbxmlError } {
+    let cur: u64 = pos
+    if v < 0i32 {
+        cur = buf_write_byte(mut out, cur, '-')?
+        let mag: u64 = (0i64 - v.to_i64()).to_u64()
+        buf_write_u64_dec(mut out, cur, mag)?
+    } else {
+        buf_write_u64_dec(mut out, cur, v.to_u64())?
+    }
+}
+
+/// Push an 8-digit lowercase hex `u32` onto a `std.bytes.Bytes` buffer.
+pub fn push_hex32(mut out: std.bytes.Bytes, v: u32) {
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let shift: u32 = ((7u64 - i) * 4u64).to_u32()
+        let nib: u64 = ((v >> shift) & 0x0Fu32).to_u64()
+        out.push_byte(HEX_LOWER[nib])
+        i += 1u64
+    }
+}
+
+/// Push a compact shortest `f64` representation (omitting trailing `.0` for exact integers)
+/// into `out` — matching Rust's `Display` for `f64` on finite values.
+pub fn push_f64_compact(mut out: std.bytes.Bytes, x: f64) {
+    let s: str = ""
+    std.text.push_f64_shortest_compact(mut s, x)
+    out.push_str(s)
+}
+
+/// Push a compact shortest `f32` representation (matching Rust's `Display` for `f32` on finite values).
+pub fn push_f32_compact(mut out: std.bytes.Bytes, x: f32) {
+    // Check if exact integer representable in i64 and within reasonable range for compact form.
+    let s: str = ""
+    std.text.push_f32_shortest(mut s, x)
+    // `push_f32_shortest` appends `.0` to exact integers (e.g. `1.0`); strip `.0` for compact display.
+    let n: u64 = s.len()
+    if n >= 2u64 && s.byte(n - 2u64) == '.' && s.byte(n - 1u64) == '0' {
+        out.push_str(s[0u64..(n - 2u64)])
+    } else {
+        out.push_str(s)
+    }
+}
+
+/// Format a non-string, non-ARSC-resolved `ResValue` directly into a caller-supplied stack buffer
+/// with **0 heap allocations** for all integer, hex, boolean, color, reference, attribute,
+/// null, and `RADIX_23p0` dimension/fraction values.
+pub fn ResValue.format_scalar_into(v: ResValue, mut out: [u8]) -> u64 fails { AbxmlError } {
+    match v.kind() {
+        .Null => {
+            if v.data == DATA_NULL_EMPTY {
+                buf_write_str(mut out, 0u64, "@empty")?
+            } else {
+                buf_write_str(mut out, 0u64, "@null")?
+            }
+        },
+        .Reference | .DynamicReference => {
+            if v.data == 0u32 {
+                buf_write_str(mut out, 0u64, "@null")?
+            } else {
+                let p: u64 = buf_write_byte(mut out, 0u64, '@')?
+                buf_write_hex32(mut out, p, v.data)?
+            }
+        },
+        .Attribute | .DynamicAttribute => {
+            let p: u64 = buf_write_byte(mut out, 0u64, '?')?
+            buf_write_hex32(mut out, p, v.data)?
+        },
+        .IntDec => buf_write_i32_dec(mut out, 0u64, v.as_i32())?,
+        .IntHex => {
+            let p: u64 = buf_write_str(mut out, 0u64, "0x")?
+            buf_write_hex32(mut out, p, v.data)?
+        },
+        .IntBoolean => {
+            if v.data == 0u32 {
+                buf_write_str(mut out, 0u64, "false")?
+            } else {
+                buf_write_str(mut out, 0u64, "true")?
+            }
+        },
+        .IntColorArgb8 | .IntColorRgb8 | .IntColorArgb4 | .IntColorRgb4 => {
+            let p: u64 = buf_write_byte(mut out, 0u64, '#')?
+            buf_write_hex32(mut out, p, v.data)?
+        },
+        .Dimension => {
+            let cv: ComplexValue = ComplexValue.decode(v.data)
+            let unit: DimensionUnit = DimensionUnit.from_u8(cv.unit)?
+            let p: u64 = if cv.radix == COMPLEX_RADIX_23P0 {
+                buf_write_i32_dec(mut out, 0u64, cv.mantissa)?
+            } else {
+                let s: str = ""
+                std.text.push_f64_shortest_compact(mut s, cv.to_f64())
+                buf_write_str(mut out, 0u64, s)?
+            }
+            buf_write_str(mut out, p, unit.suffix())?
+        },
+        .Fraction => {
+            let cv: ComplexValue = ComplexValue.decode(v.data)
+            let unit: FractionUnit = FractionUnit.from_u8(cv.unit)?
+            let p: u64 = if cv.radix == COMPLEX_RADIX_23P0 {
+                let scaled: i64 = cv.mantissa.to_i64() * 100i64
+                if scaled < 0i64 {
+                    let q: u64 = buf_write_byte(mut out, 0u64, '-')?
+                    buf_write_u64_dec(mut out, q, (0i64 - scaled).to_u64())?
+                } else {
+                    buf_write_u64_dec(mut out, 0u64, scaled.to_u64())?
+                }
+            } else {
+                let s: str = ""
+                std.text.push_f64_shortest_compact(mut s, cv.to_f64() * 100.0f64)
+                buf_write_str(mut out, 0u64, s)?
+            }
+            buf_write_str(mut out, p, unit.suffix())?
+        },
+        .Float => {
+            let s: str = ""
+            std.text.push_f32_shortest(mut s, v.as_f32())
+            let n: u64 = s.len()
+            if n >= 2u64 && s.byte(n - 2u64) == '.' && s.byte(n - 1u64) == '0' {
+                buf_write_str(mut out, 0u64, s[0u64..(n - 2u64)])?
+            } else {
+                buf_write_str(mut out, 0u64, s)?
+            }
+        },
+        .String => {
+            let p: u64 = buf_write_str(mut out, 0u64, "@string/")?
+            buf_write_u64_dec(mut out, p, v.data.to_u64())?
+        },
+        .Unknown(t) => {
+            let p: u64 = buf_write_str(mut out, 0u64, "0x")?
+            let p2: u64 = buf_write_hex32(mut out, p, v.data)?
+            let p3: u64 = buf_write_str(mut out, p2, ":type=")?
+            buf_write_u64_dec(mut out, p3, t.to_u64())?
+        },
+    }
+}
+
+/// Format a `ResValue` (without string-pool or ARSC resolution) into an owned `str`.
+pub fn ResValue.format_scalar(v: ResValue) -> str fails { AbxmlError } {
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = v.format_scalar_into(mut buf[0u64..64u64])?
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    b.push_bytes(buf[0u64..n])
+    b.to_str() catch { std.Malformed { .. } => fail .InvalidUtfEncoding { offset: 0u64 } }
+}

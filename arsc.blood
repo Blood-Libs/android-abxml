@@ -1,0 +1,1207 @@
+/// Zero-allocation AOSP Compiled Resource Table (`resources.arsc`, `RES_TABLE_TYPE = 0x0002`)
+/// parser, configuration decoder, complex/bag map iterator, and resource ID resolver (`@0xPPTTEEEE`).
+namespace android_abxml
+
+// ---------------------------------------------------------------------------
+// ARSC Entry & Type Flags + Resource ID Decomposition
+// ---------------------------------------------------------------------------
+
+/// `ResTable_entry.flags`: complex/bag entry (`ResTable_map_entry`).
+pub const ENTRY_FLAG_COMPLEX: u16 = 0x0001u16
+
+/// `ResTable_entry.flags`: entry declared public.
+pub const ENTRY_FLAG_PUBLIC: u16 = 0x0002u16
+
+/// `ResTable_entry.flags`: weak entry overridable by strong entries.
+pub const ENTRY_FLAG_WEAK: u16 = 0x0004u16
+
+/// `ResTable_entry.flags`: compact 8-byte entry storing key (`u16`), type (`flags >> 8`), and `data` (`u32`).
+pub const ENTRY_FLAG_COMPACT: u16 = 0x0008u16
+
+/// `ResTable_entry.flags`: entry relies on Android feature flags.
+pub const ENTRY_FLAG_USES_FEATURE_FLAGS: u16 = 0x0010u16
+
+/// `ResTable_type.flags`: sparse `(entry_id: u16, offset16: u16)` entry table (API 26+).
+pub const TYPE_FLAG_SPARSE: u8 = 0x01u8
+
+/// `ResTable_type.flags`: dense 16-bit shifted offsets (`real_offset = offset16 * 4`).
+pub const TYPE_FLAG_OFFSET16: u8 = 0x02u8
+
+/// `ResTable_package` standard header size (Android 5.0+, includes `typeIdOffset`).
+pub const PACKAGE_HEADER_SIZE: u16 = 288u16
+
+/// `ResTable_package` legacy header size (Android <= 4.4, without `typeIdOffset`).
+pub const PACKAGE_HEADER_SIZE_LEGACY: u16 = 284u16
+
+/// Extract the 8-bit package ID (`0xPP`) from a 32-bit resource ID `0xPPTTEEEE`.
+@inline(always)
+pub fn res_id_package(id: u32) -> u8 {
+    ((id >> 24u32) & 0xFFu32).to_u8()
+}
+
+/// Extract the 8-bit 1-based type ID (`0xTT`) from a 32-bit resource ID `0xPPTTEEEE`.
+@inline(always)
+pub fn res_id_type(id: u32) -> u8 {
+    ((id >> 16u32) & 0xFFu32).to_u8()
+}
+
+/// Extract the 16-bit entry ID (`0xEEEE`) from a 32-bit resource ID `0xPPTTEEEE`.
+@inline(always)
+pub fn res_id_entry(id: u32) -> u16 {
+    (id & 0xFFFFu32).to_u16()
+}
+
+/// Compose a 32-bit AOSP resource ID `0xPPTTEEEE`.
+@inline(always)
+pub fn make_res_id(package_id: u8, type_id: u8, entry_id: u16) -> u32 {
+    (package_id.to_u32() << 24u32)
+        | (type_id.to_u32() << 16u32)
+        | entry_id.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// ResTable_config (up to 64 bytes)
+// ---------------------------------------------------------------------------
+
+/// Decoded AOSP `ResTable_config` resource qualifier configuration (zero-allocation `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct ResTableConfig {
+    /// Declared config structure size in bytes (typically 28..64).
+    pub size: u32
+    /// `mcc` (`u16` low) | `mnc` (`u16` high).
+    pub imsi: u32
+    /// `language[2]` (low 16 bits) | `country[2]` (high 16 bits).
+    pub locale: u32
+    /// `orientation` (`u8`) | `touchscreen` (`u8`) | `density` (`u16`).
+    pub screen_type: u32
+    /// `keyboard` (`u8`) | `navigation` (`u8`) | `inputFlags` (`u8`) | `grammaticalInflection` (`u8`).
+    pub input: u32
+    /// `screenWidth` (`u16` low) | `screenHeight` (`u16` high).
+    pub screen_size: u32
+    /// `sdkVersion` (`u16` low) | `minorVersion` (`u16` high).
+    pub version: u32
+    /// `screenLayout` (`u8`) | `uiMode` (`u8`) | `smallestScreenWidthDp` (`u16`).
+    pub screen_config: u32
+    /// `screenWidthDp` (`u16` low) | `screenHeightDp` (`u16` high).
+    pub screen_size_dp: u32
+    /// ISO-15924 4-byte script tag (e.g. `"Latn"`).
+    pub locale_script: [u8; 4]
+    /// BCP-47 8-byte locale variant.
+    pub locale_variant: [u8; 8]
+    /// `screenLayout2` (`u8`) | `colorMode` (`u8`) | reserved (`u16`).
+    pub screen_config_2: u32
+    /// Whether `locale_script` was automatically computed.
+    pub locale_script_was_computed: bool
+    /// BCP-47 Unicode numbering system (`-u-nu-`).
+    pub locale_numbering_system: [u8; 8]
+}
+
+/// Default empty ("any") configuration (`size = 64`, all qualifiers 0).
+pub fn ResTableConfig.default_config() -> ResTableConfig {
+    ResTableConfig {
+        size: 64u32,
+        imsi: 0u32,
+        locale: 0u32,
+        screen_type: 0u32,
+        input: 0u32,
+        screen_size: 0u32,
+        version: 0u32,
+        screen_config: 0u32,
+        screen_size_dp: 0u32,
+        locale_script: [0u8; 4],
+        locale_variant: [0u8; 8],
+        screen_config_2: 0u32,
+        locale_script_was_computed: false,
+        locale_numbering_system: [0u8; 8],
+    }
+}
+
+/// Parse a `ResTable_config` at `offset` bounded by `max_bytes`.
+pub fn ResTableConfig.parse(data: [u8], offset: u64, max_bytes: u64) -> ResTableConfig fails { AbxmlError } {
+    if max_bytes < 4u64 {
+        fail .InvalidConfig { offset, size: 0u32 }
+    }
+    check_bounds(data.len(), offset, 4u64)?
+    let raw_size: u32 = load_u32_le(data, offset)
+    if raw_size < 4u32 {
+        fail .InvalidConfig { offset, size: raw_size }
+    }
+    let eff: u64 = if raw_size.to_u64() <= max_bytes { raw_size.to_u64() } else { max_bytes }
+    check_bounds(data.len(), offset, eff)?
+
+    let cfg: ResTableConfig = ResTableConfig.default_config()
+    cfg.size = eff.to_u32()
+    if eff >= 8u64 { cfg.imsi = load_u32_le(data, offset + 4u64) }
+    if eff >= 12u64 { cfg.locale = load_u32_le(data, offset + 8u64) }
+    if eff >= 16u64 { cfg.screen_type = load_u32_le(data, offset + 12u64) }
+    if eff >= 20u64 { cfg.input = load_u32_le(data, offset + 16u64) }
+    if eff >= 24u64 { cfg.screen_size = load_u32_le(data, offset + 20u64) }
+    if eff >= 28u64 { cfg.version = load_u32_le(data, offset + 24u64) }
+    if eff >= 32u64 { cfg.screen_config = load_u32_le(data, offset + 28u64) }
+    if eff >= 36u64 { cfg.screen_size_dp = load_u32_le(data, offset + 32u64) }
+    if eff >= 40u64 {
+        let i: u64 = 0u64
+        while i < 4u64 {
+            cfg.locale_script[i] = data[offset + 36u64 + i]
+            i += 1u64
+        }
+    }
+    if eff >= 48u64 {
+        let i: u64 = 0u64
+        while i < 8u64 {
+            cfg.locale_variant[i] = data[offset + 40u64 + i]
+            i += 1u64
+        }
+    }
+    if eff >= 52u64 { cfg.screen_config_2 = load_u32_le(data, offset + 48u64) }
+    if eff >= 53u64 { cfg.locale_script_was_computed = data[offset + 52u64] != 0u8 }
+    if eff >= 61u64 {
+        let i: u64 = 0u64
+        while i < 8u64 {
+            cfg.locale_numbering_system[i] = data[offset + 53u64 + i]
+            i += 1u64
+        }
+    }
+    cfg
+}
+
+/// True when all qualifier fields are zero (the default/fallback resource configuration).
+pub fn ResTableConfig.is_default(c: ResTableConfig) -> bool {
+    if c.imsi != 0u32
+        || c.locale != 0u32
+        || c.screen_type != 0u32
+        || c.input != 0u32
+        || c.screen_size != 0u32
+        || c.version != 0u32
+        || c.screen_config != 0u32
+        || c.screen_size_dp != 0u32
+        || c.screen_config_2 != 0u32
+        || c.locale_script_was_computed
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if c.locale_script[i] != 0u8 { return false }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 8u64 {
+        if c.locale_variant[j] != 0u8 || c.locale_numbering_system[j] != 0u8 {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+/// Compare two configs by their qualifier fields (ignoring declared struct `size`).
+pub fn ResTableConfig.same_qualifiers(a: ResTableConfig, b: ResTableConfig) -> bool {
+    if a.imsi != b.imsi
+        || a.locale != b.locale
+        || a.screen_type != b.screen_type
+        || a.input != b.input
+        || a.screen_size != b.screen_size
+        || a.version != b.version
+        || a.screen_config != b.screen_config
+        || a.screen_size_dp != b.screen_size_dp
+        || a.screen_config_2 != b.screen_config_2
+        || a.locale_script_was_computed != b.locale_script_was_computed
+    {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < 4u64 {
+        if a.locale_script[i] != b.locale_script[i] { return false }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 8u64 {
+        if a.locale_variant[j] != b.locale_variant[j]
+            || a.locale_numbering_system[j] != b.locale_numbering_system[j]
+        {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+@inline(always) pub fn ResTableConfig.mcc(c: ResTableConfig) -> u16 { (c.imsi & 0xFFFFu32).to_u16() }
+@inline(always) pub fn ResTableConfig.mnc(c: ResTableConfig) -> u16 { ((c.imsi >> 16u32) & 0xFFFFu32).to_u16() }
+@inline(always) pub fn ResTableConfig.orientation(c: ResTableConfig) -> u8 { (c.screen_type & 0xFFu32).to_u8() }
+@inline(always) pub fn ResTableConfig.touchscreen(c: ResTableConfig) -> u8 { ((c.screen_type >> 8u32) & 0xFFu32).to_u8() }
+@inline(always) pub fn ResTableConfig.density(c: ResTableConfig) -> u16 { ((c.screen_type >> 16u32) & 0xFFFFu32).to_u16() }
+@inline(always) pub fn ResTableConfig.sdk_version(c: ResTableConfig) -> u16 { (c.version & 0xFFFFu32).to_u16() }
+@inline(always) pub fn ResTableConfig.minor_version(c: ResTableConfig) -> u16 { ((c.version >> 16u32) & 0xFFFFu32).to_u16() }
+@inline(always) pub fn ResTableConfig.smallest_screen_width_dp(c: ResTableConfig) -> u16 { ((c.screen_config >> 16u32) & 0xFFFFu32).to_u16() }
+@inline(always) pub fn ResTableConfig.screen_width_dp(c: ResTableConfig) -> u16 { (c.screen_size_dp & 0xFFFFu32).to_u16() }
+@inline(always) pub fn ResTableConfig.screen_height_dp(c: ResTableConfig) -> u16 { ((c.screen_size_dp >> 16u32) & 0xFFFFu32).to_u16() }
+
+/// Unpack a 2-byte AOSP language or region field (2 ASCII chars or packed 3-char code) into `out`.
+priv fn unpack_locale_pair(b0: u8, b1: u8, base: u8, mut out: [u8]) -> u64 {
+    if b0 == 0u8 && b1 == 0u8 {
+        return 0u64
+    }
+    if (b0 & 0x80u8) != 0u8 {
+        let first: u8 = (b1 & 0x1Fu8) + base
+        let second: u8 = (((b1 & 0xE0u8) >> 5u8) | ((b0 & 0x03u8) << 3u8)) + base
+        let third: u8 = ((b0 & 0x7Cu8) >> 2u8) + base
+        out[0u64] = first
+        out[1u64] = second
+        out[2u64] = third
+        return 3u64
+    }
+    out[0u64] = b0
+    out[1u64] = b1
+    2u64
+}
+
+/// Decode the language code (`"en"`, `"pt"`, `"fil"`, or `""` for any) into an owned `str`.
+pub fn ResTableConfig.language(c: ResTableConfig) -> str {
+    let b0: u8 = (c.locale & 0xFFu32).to_u8()
+    let b1: u8 = ((c.locale >> 8u32) & 0xFFu32).to_u8()
+    let tmp: [u8; 4] = [0u8; 4]
+    let len: u64 = unpack_locale_pair(b0, b1, 'a', mut tmp[0u64..4u64])
+    if len == 0u64 { return "" }
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < len {
+        let ch: u8 = tmp[i]
+        if ch < 0x20u8 || ch >= 0x7Fu8 { return "" }
+        s.push_byte(ch)
+        i += 1u64
+    }
+    s
+}
+
+/// Decode the country/region code (`"US"`, `"BR"`, `"419"`, or `""` for any) into an owned `str`.
+pub fn ResTableConfig.country(c: ResTableConfig) -> str {
+    let b0: u8 = ((c.locale >> 16u32) & 0xFFu32).to_u8()
+    let b1: u8 = ((c.locale >> 24u32) & 0xFFu32).to_u8()
+    let tmp: [u8; 4] = [0u8; 4]
+    let len: u64 = unpack_locale_pair(b0, b1, '0', mut tmp[0u64..4u64])
+    if len == 0u64 { return "" }
+    let s: str = ""
+    let i: u64 = 0u64
+    while i < len {
+        let ch: u8 = tmp[i]
+        if ch < 0x20u8 || ch >= 0x7Fu8 { return "" }
+        s.push_byte(ch)
+        i += 1u64
+    }
+    s
+}
+
+/// Construct a `ResTableConfig` with 2-letter ASCII language/country, density, and SDK version.
+pub fn ResTableConfig.with_qualifiers(
+    lang: str,
+    country: str,
+    density: u16,
+    sdk_version: u16,
+) -> ResTableConfig {
+    let c: ResTableConfig = ResTableConfig.default_config()
+    let l0: u32 = if lang.len() >= 1u64 { lang.byte(0u64).to_u32() } else { 0u32 }
+    let l1: u32 = if lang.len() >= 2u64 { lang.byte(1u64).to_u32() } else { 0u32 }
+    let r0: u32 = if country.len() >= 1u64 { country.byte(0u64).to_u32() } else { 0u32 }
+    let r1: u32 = if country.len() >= 2u64 { country.byte(1u64).to_u32() } else { 0u32 }
+    c.locale = l0 | (l1 << 8u32) | (r0 << 16u32) | (r1 << 24u32)
+    c.screen_type = density.to_u32() << 16u32
+    c.version = sdk_version.to_u32()
+    c
+}
+
+// ---------------------------------------------------------------------------
+// ARSC Entry Views (Simple, Compact, Complex/Bag)
+// ---------------------------------------------------------------------------
+
+/// One key/value entry inside a complex/bag `ResTable_map_entry` (12 bytes on the wire).
+@derive(Copy, Eq, Show)
+pub struct ResTableMapItem {
+    /// Attribute resource identifier (or special `ATTR_*` constant).
+    pub name: u32
+    /// Typed value associated with `name`.
+    pub value: ResValue
+}
+
+/// Zero-allocation iterator over the `ResTable_map` items of a complex/bag resource entry.
+@derive(Copy)
+pub struct ResTableMapIter {
+    priv data: [u8]
+    priv pos: u64
+    priv remaining: u32
+}
+
+@inline(always)
+pub fn ResTableMapIter.remaining(it: ResTableMapIter) -> u32 {
+    it.remaining
+}
+
+/// Yield the next `ResTableMapItem` (0 heap allocations).
+pub fn ResTableMapIter.next(mut it: ResTableMapIter) -> Option<ResTableMapItem> {
+    if it.remaining == 0u32 {
+        return .None
+    }
+    let name: u32 = load_u32_le(it.data, it.pos)
+    let size: u16 = load_u16_le(it.data, it.pos + 4u64)
+    let res0: u8 = it.data[it.pos + 6u64]
+    let value_type: u8 = it.data[it.pos + 7u64]
+    let val_data: u32 = load_u32_le(it.data, it.pos + 8u64)
+    it.pos += 12u64
+    it.remaining -= 1u32
+    .Some(ResTableMapItem {
+        name,
+        value: ResValue { size, res0, value_type, data: val_data },
+    })
+}
+
+/// Simple (or compact-decoded) `ResTable_entry` holding a single `ResValue`.
+@derive(Copy, Eq, Show)
+pub struct ResTableSimpleEntry {
+    /// 16-bit entry ID within the `ResTable_type`.
+    pub entry_id: u16
+    /// Raw `ResTable_entry.flags`.
+    pub flags: u16
+    /// Index into the package's `keyStrings` string pool.
+    pub key_idx: u32
+    /// Decoded `ResValue`.
+    pub value: ResValue
+}
+
+/// Zero-allocation view of a complex/bag `ResTable_map_entry`.
+@derive(Copy)
+pub struct ResTableComplexEntryView {
+    /// 16-bit entry ID within the `ResTable_type`.
+    pub entry_id: u16
+    /// Raw `ResTable_entry.flags` (includes `ENTRY_FLAG_COMPLEX`).
+    pub flags: u16
+    /// Index into the package's `keyStrings` string pool.
+    pub key_idx: u32
+    /// Parent style/bag resource ID (or `0` if none).
+    pub parent: u32
+    /// Number of `ResTable_map` items.
+    pub count: u32
+    priv data: [u8]
+    priv items_start: u64
+}
+
+/// Zero-allocation iterator over the `ResTable_map` key/value pairs in this bag entry.
+@inline(always)
+pub fn ResTableComplexEntryView.items(e: ResTableComplexEntryView) -> ResTableMapIter {
+    ResTableMapIter { data: e.data, pos: e.items_start, remaining: e.count }
+}
+
+/// Discriminated zero-allocation view of a present ARSC entry.
+@derive(Copy)
+pub enum ResTableEntryView {
+    Simple(ResTableSimpleEntry),
+    Complex(ResTableComplexEntryView),
+}
+
+/// Entry ID of either simple or complex entry.
+@inline(always)
+pub fn ResTableEntryView.entry_id(e: ResTableEntryView) -> u16 {
+    match e {
+        .Simple(s) => s.entry_id,
+        .Complex(c) => c.entry_id,
+    }
+}
+
+/// Key string-pool index of either simple or complex entry.
+@inline(always)
+pub fn ResTableEntryView.key_idx(e: ResTableEntryView) -> u32 {
+    match e {
+        .Simple(s) => s.key_idx,
+        .Complex(c) => c.key_idx,
+    }
+}
+
+/// Raw entry flags of either simple or complex entry.
+@inline(always)
+pub fn ResTableEntryView.flags(e: ResTableEntryView) -> u16 {
+    match e {
+        .Simple(s) => s.flags,
+        .Complex(c) => c.flags,
+    }
+}
+
+/// Parse one entry (simple, compact, or complex/bag) at `offset` inside `entries_slice`.
+priv fn parse_table_entry(entries_slice: [u8], offset: u64, entry_id: u16) -> ResTableEntryView fails { AbxmlError } {
+    if offset > entries_slice.len() || 8u64 > entries_slice.len() - offset {
+        fail .InvalidEntry { offset, entry_id }
+    }
+    let size_or_key: u16 = load_u16_le(entries_slice, offset)
+    let flags: u16 = load_u16_le(entries_slice, offset + 2u64)
+    let key_or_data: u32 = load_u32_le(entries_slice, offset + 4u64)
+
+    if (flags & ENTRY_FLAG_COMPLEX) != 0u16 {
+        let entry_size: u64 = size_or_key.to_u64()
+        if entry_size < 16u64 || entry_size > entries_slice.len() - offset {
+            fail .InvalidEntry { offset, entry_id }
+        }
+        let parent: u32 = load_u32_le(entries_slice, offset + 8u64)
+        let count: u32 = load_u32_le(entries_slice, offset + 12u64)
+        let items_start: u64 = offset + entry_size
+        let items_bytes: u64 = count.to_u64() * 12u64
+        if items_bytes > entries_slice.len() - items_start {
+            fail .InvalidEntry { offset: items_start, entry_id }
+        }
+        return .Complex(ResTableComplexEntryView {
+            entry_id,
+            flags,
+            key_idx: key_or_data,
+            parent,
+            count,
+            data: entries_slice,
+            items_start,
+        })
+    }
+
+    if (flags & ENTRY_FLAG_COMPACT) != 0u16 {
+        let val_type: u8 = ((flags >> 8u16) & 0xFFu16).to_u8()
+        return .Simple(ResTableSimpleEntry {
+            entry_id,
+            flags,
+            key_idx: size_or_key.to_u32(),
+            value: ResValue.new(val_type, key_or_data),
+        })
+    }
+
+    let entry_size: u64 = size_or_key.to_u64()
+    if entry_size < 8u64 || entry_size + 8u64 > entries_slice.len() - offset {
+        fail .InvalidEntry { offset, entry_id }
+    }
+    let val: ResValue = ResValue.parse(entries_slice, offset + entry_size)?
+    .Simple(ResTableSimpleEntry {
+        entry_id,
+        flags,
+        key_idx: key_or_data,
+        value: val,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// ResTable_typeSpec (0x0202) & ResTable_type (0x0201)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of a `ResTable_typeSpec` chunk (`0x0202`).
+@derive(Copy)
+pub struct TypeSpecView {
+    pub type_id: u8
+    pub res0: u8
+    pub types_count: u16
+    pub entry_count: u32
+    priv data: [u8]
+    priv flags_start: u64
+}
+
+/// Parse a `ResTable_typeSpec` chunk.
+pub fn TypeSpecView.parse(chunk_bytes: [u8]) -> TypeSpecView fails { AbxmlError } {
+    let hdr: ResChunkHeader = ResChunkHeader.parse(chunk_bytes, 0u64)?
+    if hdr.chunk_type != RES_TABLE_TYPE_SPEC_TYPE {
+        fail .UnexpectedChunkType { expected: RES_TABLE_TYPE_SPEC_TYPE, found: hdr.chunk_type, offset: 0u64 }
+    }
+    if hdr.header_size < 16u16 {
+        fail .InvalidChunkHeader {
+            offset: 0u64,
+            chunk_type: hdr.chunk_type,
+            header_size: hdr.header_size,
+            size: hdr.size,
+        }
+    }
+    let type_id: u8 = chunk_bytes[8u64]
+    if type_id == 0u8 {
+        fail .InvalidTypeChunk { offset: 8u64, type_id: 0u8 }
+    }
+    let res0: u8 = chunk_bytes[9u64]
+    let types_count: u16 = load_u16_le(chunk_bytes, 10u64)
+    let entry_count: u32 = load_u32_le(chunk_bytes, 12u64)
+    let flags_start: u64 = hdr.header_size.to_u64()
+    let flags_bytes: u64 = entry_count.to_u64() * 4u64
+    if flags_bytes > hdr.size.to_u64() - flags_start {
+        fail .InvalidTypeChunk { offset: flags_start, type_id }
+    }
+    TypeSpecView {
+        type_id,
+        res0,
+        types_count,
+        entry_count,
+        data: chunk_bytes[0u64..hdr.size.to_u64()],
+        flags_start,
+    }
+}
+
+/// O(1) read of the `u32` configuration mask for entry `idx`.
+pub fn TypeSpecView.flag_at(ts: TypeSpecView, idx: u32) -> u32 fails { AbxmlError } {
+    if idx >= ts.entry_count {
+        fail .InvalidTypeChunk { offset: ts.flags_start, type_id: ts.type_id }
+    }
+    load_u32_le(ts.data, ts.flags_start + idx.to_u64() * 4u64)
+}
+
+/// Zero-allocation view of a `ResTable_type` chunk (`0x0201`).
+@derive(Copy)
+pub struct TypeChunkView {
+    pub type_id: u8
+    pub flags: u8
+    pub reserved: u16
+    pub entry_count: u32
+    pub entries_start: u32
+    pub config: ResTableConfig
+    priv data: [u8]
+    priv offsets_start: u64
+    priv entries_slice: [u8]
+}
+
+@inline(always)
+pub fn TypeChunkView.is_sparse(tc: TypeChunkView) -> bool {
+    (tc.flags & TYPE_FLAG_SPARSE) != 0u8
+}
+
+@inline(always)
+pub fn TypeChunkView.is_offset16(tc: TypeChunkView) -> bool {
+    (tc.flags & TYPE_FLAG_OFFSET16) != 0u8
+}
+
+/// Parse a `ResTable_type` chunk (`0x0201`).
+pub fn TypeChunkView.parse(chunk_bytes: [u8]) -> TypeChunkView fails { AbxmlError } {
+    let hdr: ResChunkHeader = ResChunkHeader.parse(chunk_bytes, 0u64)?
+    if hdr.chunk_type != RES_TABLE_TYPE_TYPE {
+        fail .UnexpectedChunkType { expected: RES_TABLE_TYPE_TYPE, found: hdr.chunk_type, offset: 0u64 }
+    }
+    if hdr.header_size < 24u16 {
+        fail .InvalidChunkHeader {
+            offset: 0u64,
+            chunk_type: hdr.chunk_type,
+            header_size: hdr.header_size,
+            size: hdr.size,
+        }
+    }
+    let chunk_size: u64 = hdr.size.to_u64()
+    let type_id: u8 = chunk_bytes[8u64]
+    if type_id == 0u8 {
+        fail .InvalidTypeChunk { offset: 8u64, type_id: 0u8 }
+    }
+    let flags: u8 = chunk_bytes[9u64]
+    let reserved: u16 = load_u16_le(chunk_bytes, 10u64)
+    let entry_count: u32 = load_u32_le(chunk_bytes, 12u64)
+    let entries_start: u32 = load_u32_le(chunk_bytes, 16u64)
+
+    let hs: u64 = hdr.header_size.to_u64()
+    let config: ResTableConfig = ResTableConfig.parse(chunk_bytes, 20u64, hs - 20u64)?
+
+    let es: u64 = entries_start.to_u64()
+    let elem_stride: u64 = if (flags & TYPE_FLAG_SPARSE) != 0u8 {
+        4u64
+    } else if (flags & TYPE_FLAG_OFFSET16) != 0u8 {
+        2u64
+    } else {
+        4u64
+    }
+    let table_bytes: u64 = entry_count.to_u64() * elem_stride
+    if table_bytes > chunk_size - hs {
+        fail .InvalidTypeChunk { offset: hs, type_id }
+    }
+    if entry_count > 0u32 && (es < hs + table_bytes || es > chunk_size) {
+        fail .InvalidTypeChunk { offset: es, type_id }
+    }
+    let entries_slice: [u8] = if es <= chunk_size {
+        chunk_bytes[es..chunk_size]
+    } else {
+        chunk_bytes[chunk_size..chunk_size]
+    }
+
+    TypeChunkView {
+        type_id,
+        flags,
+        reserved,
+        entry_count,
+        entries_start,
+        config,
+        data: chunk_bytes[0u64..chunk_size],
+        offsets_start: hs,
+        entries_slice,
+    }
+}
+
+/// Convert a 16-bit shifted offset (`NO_ENTRY16` -> `NO_ENTRY`, else `off << 2`).
+@inline(always)
+priv fn expand_offset16(off16: u16) -> u32 {
+    if off16 == NO_ENTRY16 { NO_ENTRY } else { off16.to_u32() << 2u32 }
+}
+
+/// O(1) (dense/offset16) or O(log N) (sparse) zero-allocation lookup of `entry_id` in this type chunk.
+///
+/// Returns `.None` if `entry_id` is absent (`NO_ENTRY` or out of range).
+pub fn TypeChunkView.entry_at(tc: TypeChunkView, entry_id: u16) -> Option<ResTableEntryView> fails { AbxmlError } {
+    if tc.is_sparse() {
+        // Binary search sorted `(idx: u16, offset16: u16)` table.
+        let lo: u64 = 0u64
+        let hi: u64 = tc.entry_count.to_u64()
+        while lo < hi {
+            let mid: u64 = lo + ((hi - lo) >> 1u64)
+            let p: u64 = tc.offsets_start + mid * 4u64
+            let id_at: u16 = load_u16_le(tc.data, p)
+            if id_at == entry_id {
+                let off32: u32 = expand_offset16(load_u16_le(tc.data, p + 2u64))
+                if off32 == NO_ENTRY {
+                    return .None
+                }
+                return .Some(parse_table_entry(tc.entries_slice, off32.to_u64(), entry_id)?)
+            } else if id_at < entry_id {
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        return .None
+    }
+
+    let idx: u32 = entry_id.to_u32()
+    if idx >= tc.entry_count {
+        return .None
+    }
+    let off32: u32 = if tc.is_offset16() {
+        let p: u64 = tc.offsets_start + idx.to_u64() * 2u64
+        expand_offset16(load_u16_le(tc.data, p))
+    } else {
+        let p: u64 = tc.offsets_start + idx.to_u64() * 4u64
+        load_u32_le(tc.data, p)
+    }
+    if off32 == NO_ENTRY {
+        return .None
+    }
+    .Some(parse_table_entry(tc.entries_slice, off32.to_u64(), entry_id)?)
+}
+
+/// Zero-allocation iterator over all present (non-`NO_ENTRY`) entries in a `TypeChunkView`.
+@derive(Copy)
+pub struct TypeEntryIter {
+    priv tc: TypeChunkView
+    priv pos: u32
+}
+
+/// Create a `TypeEntryIter` over all present entries in `tc`.
+@inline(always)
+pub fn TypeChunkView.entries(tc: TypeChunkView) -> TypeEntryIter {
+    TypeEntryIter { tc, pos: 0u32 }
+}
+
+/// Yield the next present `ResTableEntryView`, skipping `NO_ENTRY` slots.
+pub fn TypeEntryIter.next(mut it: TypeEntryIter) -> Option<ResTableEntryView> fails { AbxmlError } {
+    while it.pos < it.tc.entry_count {
+        let cur: u32 = it.pos
+        it.pos += 1u32
+        if it.tc.is_sparse() {
+            let p: u64 = it.tc.offsets_start + cur.to_u64() * 4u64
+            let entry_id: u16 = load_u16_le(it.tc.data, p)
+            let off32: u32 = expand_offset16(load_u16_le(it.tc.data, p + 2u64))
+            if off32 != NO_ENTRY {
+                return .Some(parse_table_entry(it.tc.entries_slice, off32.to_u64(), entry_id)?)
+            }
+        } else if it.tc.is_offset16() {
+            let p: u64 = it.tc.offsets_start + cur.to_u64() * 2u64
+            let off32: u32 = expand_offset16(load_u16_le(it.tc.data, p))
+            if off32 != NO_ENTRY {
+                return .Some(parse_table_entry(it.tc.entries_slice, off32.to_u64(), cur.to_u16())?)
+            }
+        } else {
+            let p: u64 = it.tc.offsets_start + cur.to_u64() * 4u64
+            let off32: u32 = load_u32_le(it.tc.data, p)
+            if off32 != NO_ENTRY {
+                return .Some(parse_table_entry(it.tc.entries_slice, off32.to_u64(), cur.to_u16())?)
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// ResTable_package (0x0200)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of one `ResTable_package` chunk (`0x0200`) inside `resources.arsc`.
+@derive(Copy)
+pub struct PackageView {
+    pub id: u32
+    pub last_public_type: u32
+    pub last_public_key: u32
+    pub type_id_offset: u32
+    priv data: [u8]
+    priv body_start: u64
+    priv type_pool: Option<StringPoolView>
+    priv key_pool: Option<StringPoolView>
+}
+
+/// Parse a `ResTable_package` chunk (`0x0200`).
+pub fn PackageView.parse(chunk_bytes: [u8]) -> PackageView fails { AbxmlError } {
+    let hdr: ResChunkHeader = ResChunkHeader.parse(chunk_bytes, 0u64)?
+    if hdr.chunk_type != RES_TABLE_PACKAGE_TYPE {
+        fail .UnexpectedChunkType { expected: RES_TABLE_PACKAGE_TYPE, found: hdr.chunk_type, offset: 0u64 }
+    }
+    if hdr.header_size < PACKAGE_HEADER_SIZE_LEGACY {
+        fail .InvalidPackage { offset: 0u64 }
+    }
+    let chunk_size: u64 = hdr.size.to_u64()
+    let pkg_slice: [u8] = chunk_bytes[0u64..chunk_size]
+    let id: u32 = load_u32_le(pkg_slice, 8u64)
+    let type_strings_off: u32 = load_u32_le(pkg_slice, 268u64)
+    let last_public_type: u32 = load_u32_le(pkg_slice, 272u64)
+    let key_strings_off: u32 = load_u32_le(pkg_slice, 276u64)
+    let last_public_key: u32 = load_u32_le(pkg_slice, 280u64)
+    let type_id_offset: u32 = if hdr.header_size >= PACKAGE_HEADER_SIZE {
+        load_u32_le(pkg_slice, 284u64)
+    } else {
+        0u32
+    }
+
+    let type_pool: Option<StringPoolView> = if type_strings_off != 0u32 {
+        let off: u64 = type_strings_off.to_u64()
+        if off >= chunk_size {
+            fail .InvalidPackage { offset: off }
+        }
+        .Some(StringPoolView.parse(pkg_slice[off..chunk_size])?)
+    } else {
+        .None
+    }
+
+    let key_pool: Option<StringPoolView> = if key_strings_off != 0u32 {
+        let off: u64 = key_strings_off.to_u64()
+        if off >= chunk_size {
+            fail .InvalidPackage { offset: off }
+        }
+        .Some(StringPoolView.parse(pkg_slice[off..chunk_size])?)
+    } else {
+        .None
+    }
+
+    PackageView {
+        id,
+        last_public_type,
+        last_public_key,
+        type_id_offset,
+        data: pkg_slice,
+        body_start: hdr.header_size.to_u64(),
+        type_pool,
+        key_pool,
+    }
+}
+
+/// Package ID as low 8 bits (`0x01` = android, `0x7f` = app).
+@inline(always)
+pub fn PackageView.package_id(pkg: PackageView) -> u8 {
+    (pkg.id & 0xFFu32).to_u8()
+}
+
+/// Raw 256-byte NUL-terminated UTF-16LE `name[128]` field.
+@inline(always)
+pub fn PackageView.name_utf16_raw(pkg: PackageView) -> [u8] {
+    pkg.data[12u64..268u64]
+}
+
+/// Decode the UTF-16LE package name into a caller-supplied UTF-8 stack buffer (0 heap allocations).
+pub fn PackageView.decode_name_into(pkg: PackageView, mut out: [u8]) -> u64 fails { AbxmlError } {
+    let raw: [u8] = pkg.name_utf16_raw()
+    let end: u64 = 0u64
+    while end + 2u64 <= 256u64 {
+        if raw[end] == 0u8 && raw[end + 1u64] == 0u8 {
+            break
+        }
+        end += 2u64
+    }
+    decode_utf16le_into(raw[0u64..end], mut out)?
+}
+
+/// Decode the package name (e.g. `"com.example.demoapp"`) into an owned `str`.
+pub fn PackageView.name(pkg: PackageView) -> str fails { AbxmlError } {
+    let buf: [u8; 512] = [0u8; 512]
+    let len: u64 = pkg.decode_name_into(mut buf[0u64..512u64])?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    out.push_bytes(buf[0u64..len])
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidUtfEncoding { offset: 12u64 } }
+}
+
+/// Optional `typeStrings` string pool of this package.
+@inline(always)
+pub fn PackageView.type_strings(pkg: PackageView) -> Option<StringPoolView> {
+    pkg.type_pool
+}
+
+/// Optional `keyStrings` string pool of this package.
+@inline(always)
+pub fn PackageView.key_strings(pkg: PackageView) -> Option<StringPoolView> {
+    pkg.key_pool
+}
+
+/// Lookup the type name (e.g. `"string"`, `"color"`, `"layout"`) for 1-based `type_id`.
+pub fn PackageView.type_name(pkg: PackageView, type_id: u8) -> StringEntryView fails { AbxmlError } {
+    if type_id == 0u8 {
+        fail .InvalidTypeChunk { offset: 0u64, type_id: 0u8 }
+    }
+    let .Some(tp) = pkg.type_pool else { fail .MissingStringPool }
+    tp.string_at((type_id - 1u8).to_u32())?
+}
+
+/// Lookup the resource key name (e.g. `"app_name"`) for `key_idx`.
+pub fn PackageView.key_name(pkg: PackageView, key_idx: u32) -> StringEntryView fails { AbxmlError } {
+    let .Some(kp) = pkg.key_pool else { fail .MissingStringPool }
+    kp.string_at(key_idx)?
+}
+
+/// Zero-allocation iterator over `ResTable_typeSpec` chunks inside a `PackageView`.
+@derive(Copy)
+pub struct PackageTypeSpecIter {
+    priv chunks: ChunkIter
+    priv data: [u8]
+}
+
+/// Iterate all `RES_TABLE_TYPE_SPEC_TYPE` (`0x0202`) chunks in `pkg`.
+@inline(always)
+pub fn PackageView.type_specs(pkg: PackageView) -> PackageTypeSpecIter {
+    PackageTypeSpecIter {
+        chunks: ChunkIter.new(pkg.data, pkg.body_start, pkg.data.len()),
+        data: pkg.data,
+    }
+}
+
+/// Yield the next `TypeSpecView`.
+pub fn PackageTypeSpecIter.next(mut it: PackageTypeSpecIter) -> Option<TypeSpecView> fails { AbxmlError } {
+    loop {
+        let .Some(span) = it.chunks.next()? else { return .None }
+        if span.header.chunk_type == RES_TABLE_TYPE_SPEC_TYPE {
+            return .Some(TypeSpecView.parse(span.bytes(it.data))?)
+        }
+    }
+}
+
+/// Zero-allocation iterator over `ResTable_type` chunks inside a `PackageView`.
+@derive(Copy)
+pub struct PackageTypeIter {
+    priv chunks: ChunkIter
+    priv data: [u8]
+}
+
+/// Iterate all `RES_TABLE_TYPE_TYPE` (`0x0201`) chunks in `pkg`.
+@inline(always)
+pub fn PackageView.types(pkg: PackageView) -> PackageTypeIter {
+    PackageTypeIter {
+        chunks: ChunkIter.new(pkg.data, pkg.body_start, pkg.data.len()),
+        data: pkg.data,
+    }
+}
+
+/// Yield the next `TypeChunkView`.
+pub fn PackageTypeIter.next(mut it: PackageTypeIter) -> Option<TypeChunkView> fails { AbxmlError } {
+    loop {
+        let .Some(span) = it.chunks.next()? else { return .None }
+        if span.header.chunk_type == RES_TABLE_TYPE_TYPE {
+            return .Some(TypeChunkView.parse(span.bytes(it.data))?)
+        }
+    }
+}
+
+/// Result of resolving an entry inside a `PackageView`.
+@derive(Copy)
+pub struct PackageEntryMatch {
+    pub config: ResTableConfig
+    pub entry: ResTableEntryView
+}
+
+/// Find `(type_id, entry_id)` in `pkg`, preferring an exact match on `preferred_cfg`
+/// and falling back to the first configuration that defines the entry (0 heap allocations).
+pub fn PackageView.find_entry_for_config(
+    pkg: PackageView,
+    type_id: u8,
+    entry_id: u16,
+    preferred_cfg: ResTableConfig,
+) -> Option<PackageEntryMatch> fails { AbxmlError } {
+    let pos: u64 = pkg.body_start
+    let end: u64 = pkg.data.len()
+    let has_fallback: bool = false
+    let fb_pos: u64 = 0u64
+    let fb_end: u64 = 0u64
+    while pos < end {
+        let hdr: ResChunkHeader = ResChunkHeader.parse_bounded(pkg.data, pos, end)?
+        let next_pos: u64 = pos + hdr.size.to_u64()
+        if hdr.chunk_type == RES_TABLE_TYPE_TYPE {
+            let tc: TypeChunkView = TypeChunkView.parse(pkg.data[pos..next_pos])?
+            if tc.type_id == type_id {
+                if tc.entry_at(entry_id)? is .Some(entry) {
+                    if tc.config.same_qualifiers(preferred_cfg) {
+                        return .Some(PackageEntryMatch { config: tc.config, entry })
+                    }
+                    if !has_fallback {
+                        has_fallback = true
+                        fb_pos = pos
+                        fb_end = next_pos
+                    }
+                }
+            }
+        }
+        pos = next_pos
+    }
+    if has_fallback {
+        let tc: TypeChunkView = TypeChunkView.parse(pkg.data[fb_pos..fb_end])?
+        if tc.entry_at(entry_id)? is .Some(entry) {
+            return .Some(PackageEntryMatch { config: tc.config, entry })
+        }
+    }
+    .None
+}
+
+/// Find `(type_id, entry_id)` preferring the default (empty qualifier) configuration.
+pub fn PackageView.find_entry(
+    pkg: PackageView,
+    type_id: u8,
+    entry_id: u16,
+) -> Option<PackageEntryMatch> fails { AbxmlError } {
+    pkg.find_entry_for_config(type_id, entry_id, ResTableConfig.default_config())?
+}
+
+// ---------------------------------------------------------------------------
+// Top-level ArscView (`resources.arsc`, `RES_TABLE_TYPE = 0x0002`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation resolved resource handle returned by `ArscView.resolve_resource_id`.
+@derive(Copy)
+pub struct ResolvedResource {
+    pub res_id: u32
+    pub package_id: u8
+    pub type_id: u8
+    pub entry_id: u16
+    pub type_name: StringEntryView
+    pub key_name: StringEntryView
+    pub config: ResTableConfig
+    pub entry: ResTableEntryView
+}
+
+/// Zero-allocation iterator over all `RES_TABLE_PACKAGE_TYPE` (`0x0200`) chunks in an `ArscView`.
+@derive(Copy)
+pub struct PackageIter {
+    priv chunks: ChunkIter
+    priv data: [u8]
+}
+
+/// Yield the next `PackageView`.
+pub fn PackageIter.next(mut it: PackageIter) -> Option<PackageView> fails { AbxmlError } {
+    loop {
+        let .Some(span) = it.chunks.next()? else { return .None }
+        if span.header.chunk_type == RES_TABLE_PACKAGE_TYPE {
+            return .Some(PackageView.parse(span.bytes(it.data))?)
+        }
+    }
+}
+
+/// Zero-allocation view of an Android Compiled Resource Table (`resources.arsc`).
+@derive(Copy)
+pub struct ArscView {
+    priv data: [u8]
+    priv header: ResChunkHeader
+    priv pkg_count: u32
+    priv global_pool: StringPoolView
+    priv packages_start: u64
+    priv table_end: u64
+}
+
+/// Open and validate an in-memory `resources.arsc` buffer with **0 heap allocations**.
+pub fn ArscView.open(data: [u8]) -> ArscView fails { AbxmlError } {
+    let hdr: ResChunkHeader = ResChunkHeader.parse(data, 0u64)?
+    if hdr.chunk_type != RES_TABLE_TYPE {
+        fail .UnexpectedChunkType { expected: RES_TABLE_TYPE, found: hdr.chunk_type, offset: 0u64 }
+    }
+    if hdr.header_size < 12u16 {
+        fail .InvalidChunkHeader {
+            offset: 0u64,
+            chunk_type: hdr.chunk_type,
+            header_size: hdr.header_size,
+            size: hdr.size,
+        }
+    }
+    let pkg_count: u32 = load_u32_le(data, 8u64)
+    let table_end: u64 = hdr.size.to_u64()
+    let it: ChunkIter = ChunkIter.new(data, hdr.header_size.to_u64(), table_end)
+
+    let found_pool: Option<StringPoolView> = .None
+    let packages_start: u64 = it.position()
+    loop {
+        let .Some(span) = it.next()? else { break }
+        if span.header.chunk_type == RES_STRING_POOL_TYPE {
+            found_pool = .Some(StringPoolView.parse(span.bytes(data))?)
+            packages_start = it.position()
+            break
+        }
+    }
+    let .Some(global_pool) = found_pool else { fail .MissingStringPool }
+    ArscView {
+        data: data[0u64..table_end],
+        header: hdr,
+        pkg_count,
+        global_pool,
+        packages_start,
+        table_end,
+    }
+}
+
+/// Raw top-level `ResChunkHeader` (`0x0002`).
+@inline(always)
+pub fn ArscView.header(arsc: ArscView) -> ResChunkHeader {
+    arsc.header
+}
+
+/// Declared `packageCount` in `ResTable_header`.
+@inline(always)
+pub fn ArscView.package_count(arsc: ArscView) -> u32 {
+    arsc.pkg_count
+}
+
+/// Global value string pool shared by `TYPE_STRING` entries across all packages.
+@inline(always)
+pub fn ArscView.global_strings(arsc: ArscView) -> StringPoolView {
+    arsc.global_pool
+}
+
+/// Zero-allocation iterator over every `PackageView` in this table.
+@inline(always)
+pub fn ArscView.packages(arsc: ArscView) -> PackageIter {
+    PackageIter {
+        chunks: ChunkIter.new(arsc.data, arsc.packages_start, arsc.table_end),
+        data: arsc.data,
+    }
+}
+
+/// Locate a package by its 8-bit package ID (e.g. `0x7f` for application resources).
+pub fn ArscView.package_by_id(arsc: ArscView, pkg_id: u8) -> Option<PackageView> fails { AbxmlError } {
+    let pos: u64 = arsc.packages_start
+    let end: u64 = arsc.table_end
+    while pos < end {
+        let hdr: ResChunkHeader = ResChunkHeader.parse_bounded(arsc.data, pos, end)?
+        let next_pos: u64 = pos + hdr.size.to_u64()
+        if hdr.chunk_type == RES_TABLE_PACKAGE_TYPE {
+            let pkg: PackageView = PackageView.parse(arsc.data[pos..next_pos])?
+            if pkg.package_id() == pkg_id {
+                return .Some(pkg)
+            }
+        }
+        pos = next_pos
+    }
+    .None
+}
+
+/// Resolve a 32-bit Android resource ID (`0xPPTTEEEE`, e.g. `0x7f010000`) with **0 heap allocations**.
+pub fn ArscView.resolve_resource_id(arsc: ArscView, res_id: u32) -> Option<ResolvedResource> fails { AbxmlError } {
+    let pkg_id: u8 = res_id_package(res_id)
+    let type_id: u8 = res_id_type(res_id)
+    let entry_id: u16 = res_id_entry(res_id)
+    if type_id == 0u8 {
+        return .None
+    }
+    let .Some(pkg) = arsc.package_by_id(pkg_id)? else { return .None }
+    let .Some(m) = pkg.find_entry(type_id, entry_id)? else { return .None }
+    let type_name: StringEntryView = pkg.type_name(type_id)?
+    let key_name: StringEntryView = pkg.key_name(m.entry.key_idx())?
+    .Some(ResolvedResource {
+        res_id,
+        package_id: pkg_id,
+        type_id,
+        entry_id,
+        type_name,
+        key_name,
+        config: m.config,
+        entry: m.entry,
+    })
+}
+
+/// Format `"type/key"` (e.g. `"string/app_name"`) for `res_id` into a caller-supplied stack buffer
+/// with **0 heap allocations**. Returns `.None` if `res_id` is not present in `arsc`.
+pub fn ArscView.format_resource_name_into(
+    arsc: ArscView,
+    res_id: u32,
+    mut out: [u8],
+) -> Option<u64> fails { AbxmlError } {
+    let .Some(r) = arsc.resolve_resource_id(res_id)? else { return .None }
+    let out_len: u64 = out.len()
+    let n1: u64 = r.type_name.decode_into(mut out)?
+    let p: u64 = buf_write_byte(mut out, n1, '/')?
+    if p > out_len {
+        fail .BufferTooSmall { needed: p, capacity: out_len }
+    }
+    let n2: u64 = r.key_name.decode_into(mut out[p..out_len])?
+    .Some(p + n2)
+}
+
+/// Resolve `res_id` to its `"type/key"` string (e.g. `"string/app_name"`).
+pub fn ArscView.resource_name(arsc: ArscView, res_id: u32) -> Option<str> fails { AbxmlError } {
+    let .Some(r) = arsc.resolve_resource_id(res_id)? else { return .None }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    r.type_name.push_to_bytes(mut out)?
+    out.push_byte('/')
+    r.key_name.push_to_bytes(mut out)?
+    let s: str = out.to_str() catch { std.Malformed { .. } => fail .InvalidUtfEncoding { offset: 0u64 } }
+    .Some(s)
+}
+
+/// Resolve a simple `res_id` to its formatted value string, following `TYPE_REFERENCE` chains
+/// up to `MAX_REF_DEPTH` hops with cycle protection.
+pub fn ArscView.resource_value_str(arsc: ArscView, res_id: u32) -> Option<str> fails { AbxmlError } {
+    let cur_id: u32 = res_id
+    let depth: u32 = 0u32
+    while depth < MAX_REF_DEPTH {
+        let .Some(r) = arsc.resolve_resource_id(cur_id)? else { return .None }
+        match r.entry {
+            .Simple(s) => {
+                match s.value.kind() {
+                    .Reference | .DynamicReference => {
+                        if s.value.data == 0u32 || s.value.data == cur_id {
+                            return .None
+                        }
+                        cur_id = s.value.data
+                        depth += 1u32
+                    },
+                    .String => {
+                        return .Some(arsc.global_pool.get_str(s.value.data)?)
+                    },
+                    _ => {
+                        return .Some(s.value.format_scalar()?)
+                    },
+                }
+            },
+            .Complex(_) => return .None,
+        }
+    }
+    .None
+}
+
+/// Reverse lookup: find the lowest resource ID `0xPPTTEEEE` matching `"type/key"` (e.g. `"string/app_name"`).
+pub fn ArscView.find_resource_id(arsc: ArscView, type_name: str, key_name: str) -> Option<u32> fails { AbxmlError } {
+    let best: Option<u32> = .None
+    let pit: PackageIter = arsc.packages()
+    loop {
+        let .Some(pkg) = pit.next()? else { break }
+        let .Some(tp) = pkg.type_strings() else { continue }
+        let .Some(kp) = pkg.key_strings() else { continue }
+        let .Some(t_idx) = tp.find(type_name) else { continue }
+        if t_idx >= 255u32 { continue }
+        let type_id: u8 = (t_idx + 1u32).to_u8()
+
+        let tit: PackageTypeIter = pkg.types()
+        loop {
+            let .Some(tc) = tit.next()? else { break }
+            if tc.type_id != type_id { continue }
+            let eit: TypeEntryIter = tc.entries()
+            loop {
+                let .Some(ev) = eit.next()? else { break }
+                let kv: StringEntryView = kp.string_at(ev.key_idx())?
+                if kv.equals_str(key_name) {
+                    let cand: u32 = make_res_id(pkg.package_id(), type_id, ev.entry_id())
+                    match best {
+                        .None => best = .Some(cand),
+                        .Some(prev) => {
+                            if cand < prev { best = .Some(cand) }
+                        },
+                    }
+                }
+            }
+        }
+    }
+    best
+}

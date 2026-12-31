@@ -1,0 +1,733 @@
+/// Zero-allocation Android Binary XML (`AXML`, `RES_XML_TYPE = 0x0003`) decoder,
+/// streaming event & attribute iterators (`@budget(max_heap_allocs: 0)`), and
+/// human-readable XML reconstruction (`axml_to_xml` / `axml_to_xml_with_arsc`).
+namespace android_abxml
+
+// ---------------------------------------------------------------------------
+// RES_XML_RESOURCE_MAP_TYPE (0x0180)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation view of `RES_XML_RESOURCE_MAP_TYPE` (`0x0180`), mapping string-pool
+/// indices `0..len` to 32-bit Android resource identifiers (`0x0101xxxx`, `0x7fxxxxxx`).
+@derive(Copy)
+pub struct ResourceMapView {
+    priv data: [u8]
+    priv count: u32
+}
+
+/// Empty `ResourceMapView` (for AXML files without a resource map chunk).
+@inline(always)
+pub fn ResourceMapView.empty() -> ResourceMapView {
+    ResourceMapView { data: [], count: 0u32 }
+}
+
+/// Parse a `RES_XML_RESOURCE_MAP_TYPE` chunk.
+pub fn ResourceMapView.parse(chunk_bytes: [u8]) -> ResourceMapView fails { AbxmlError } {
+    let hdr: ResChunkHeader = ResChunkHeader.parse(chunk_bytes, 0u64)?
+    if hdr.chunk_type != RES_XML_RESOURCE_MAP_TYPE {
+        fail .UnexpectedChunkType { expected: RES_XML_RESOURCE_MAP_TYPE, found: hdr.chunk_type, offset: 0u64 }
+    }
+    let body_start: u64 = hdr.header_size.to_u64()
+    let body_len: u64 = hdr.size.to_u64() - body_start
+    if (body_len & 3u64) != 0u64 {
+        fail .InvalidResourceMap { offset: body_start }
+    }
+    let count: u32 = (body_len >> 2u64).to_u32()
+    ResourceMapView {
+        data: chunk_bytes[body_start..hdr.size.to_u64()],
+        count,
+    }
+}
+
+/// Number of resource ID entries in this map.
+@inline(always)
+pub fn ResourceMapView.len(rm: ResourceMapView) -> u32 {
+    rm.count
+}
+
+/// True when the map contains zero entries.
+@inline(always)
+pub fn ResourceMapView.is_empty(rm: ResourceMapView) -> bool {
+    rm.count == 0u32
+}
+
+/// O(1) lookup of the Android resource ID for string-pool index `idx`.
+@inline(always)
+pub fn ResourceMapView.get(rm: ResourceMapView, idx: u32) -> Option<u32> {
+    if idx >= rm.count {
+        return .None
+    }
+    .Some(load_u32_le(rm.data, idx.to_u64() * 4u64))
+}
+
+/// Linear zero-allocation lookup of the string-pool index associated with `res_id`.
+pub fn ResourceMapView.find_index(rm: ResourceMapView, res_id: u32) -> Option<u32> {
+    let i: u32 = 0u32
+    while i < rm.count {
+        if load_u32_le(rm.data, i.to_u64() * 4u64) == res_id {
+            return .Some(i)
+        }
+        i += 1u32
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// XML Tree Event Structures (Zero-Allocation @derive(Copy))
+// ---------------------------------------------------------------------------
+
+/// `RES_XML_START_NAMESPACE_TYPE` (`0x0100`) or `RES_XML_END_NAMESPACE_TYPE` (`0x0101`).
+@derive(Copy, Eq, Show)
+pub struct AxmlNamespace {
+    pub line_number: u32
+    pub comment_idx: u32
+    pub prefix_idx: u32
+    pub uri_idx: u32
+}
+
+/// Single attribute inside a `RES_XML_START_ELEMENT_TYPE` (`0x0102`) chunk.
+@derive(Copy, Eq, Show)
+pub struct AxmlAttribute {
+    /// Namespace URI string-pool index (`NO_INDEX` if unprefixed).
+    pub namespace_idx: u32
+    /// Attribute local name string-pool index.
+    pub name_idx: u32
+    /// Raw string value index (`NO_INDEX` for non-string attributes).
+    pub raw_value_idx: u32
+    /// Processed typed `ResValue`.
+    pub value: ResValue
+}
+
+/// Zero-allocation iterator over the attributes of an `AxmlStartElementView`.
+@derive(Copy)
+pub struct AxmlAttrIter {
+    priv data: [u8]
+    priv pos: u64
+    priv stride: u64
+    priv remaining: u16
+}
+
+/// Remaining unread attributes in this element.
+@inline(always)
+pub fn AxmlAttrIter.remaining(it: AxmlAttrIter) -> u16 {
+    it.remaining
+}
+
+/// Yield the next `AxmlAttribute` with **0 heap allocations**.
+pub fn AxmlAttrIter.next(mut it: AxmlAttrIter) -> Option<AxmlAttribute> {
+    if it.remaining == 0u16 {
+        return .None
+    }
+    let p: u64 = it.pos
+    let namespace_idx: u32 = load_u32_le(it.data, p)
+    let name_idx: u32 = load_u32_le(it.data, p + 4u64)
+    let raw_value_idx: u32 = load_u32_le(it.data, p + 8u64)
+    let val_size: u16 = load_u16_le(it.data, p + 12u64)
+    let val_res0: u8 = it.data[p + 14u64]
+    let val_type: u8 = it.data[p + 15u64]
+    let val_data: u32 = load_u32_le(it.data, p + 16u64)
+    it.pos = p + it.stride
+    it.remaining -= 1u16
+    .Some(AxmlAttribute {
+        namespace_idx,
+        name_idx,
+        raw_value_idx,
+        value: ResValue {
+            size: val_size,
+            res0: val_res0,
+            value_type: val_type,
+            data: val_data,
+        },
+    })
+}
+
+/// Zero-allocation view of a `RES_XML_START_ELEMENT_TYPE` (`0x0102`) node.
+@derive(Copy)
+pub struct AxmlStartElementView {
+    pub line_number: u32
+    pub comment_idx: u32
+    pub namespace_idx: u32
+    pub name_idx: u32
+    pub attribute_start: u16
+    pub attribute_size: u16
+    pub attribute_count: u16
+    pub id_index: u16
+    pub class_index: u16
+    pub style_index: u16
+    priv data: [u8]
+    priv attrs_offset: u64
+}
+
+/// Zero-allocation iterator over every attribute attached to this element.
+@inline(always)
+pub fn AxmlStartElementView.attributes(el: AxmlStartElementView) -> AxmlAttrIter {
+    AxmlAttrIter {
+        data: el.data,
+        pos: el.attrs_offset,
+        stride: el.attribute_size.to_u64(),
+        remaining: el.attribute_count,
+    }
+}
+
+/// O(1) indexed access to attribute `idx` (`0 .. attribute_count`).
+pub fn AxmlStartElementView.attribute_at(el: AxmlStartElementView, idx: u16) -> Option<AxmlAttribute> {
+    if idx >= el.attribute_count {
+        return .None
+    }
+    let p: u64 = el.attrs_offset + idx.to_u64() * el.attribute_size.to_u64()
+    let namespace_idx: u32 = load_u32_le(el.data, p)
+    let name_idx: u32 = load_u32_le(el.data, p + 4u64)
+    let raw_value_idx: u32 = load_u32_le(el.data, p + 8u64)
+    let val_size: u16 = load_u16_le(el.data, p + 12u64)
+    let val_res0: u8 = el.data[p + 14u64]
+    let val_type: u8 = el.data[p + 15u64]
+    let val_data: u32 = load_u32_le(el.data, p + 16u64)
+    .Some(AxmlAttribute {
+        namespace_idx,
+        name_idx,
+        raw_value_idx,
+        value: ResValue {
+            size: val_size,
+            res0: val_res0,
+            value_type: val_type,
+            data: val_data,
+        },
+    })
+}
+
+/// `RES_XML_END_ELEMENT_TYPE` (`0x0103`) node.
+@derive(Copy, Eq, Show)
+pub struct AxmlEndElement {
+    pub line_number: u32
+    pub comment_idx: u32
+    pub namespace_idx: u32
+    pub name_idx: u32
+}
+
+/// `RES_XML_CDATA_TYPE` (`0x0104`) character data node.
+@derive(Copy, Eq, Show)
+pub struct AxmlCData {
+    pub line_number: u32
+    pub comment_idx: u32
+    /// String-pool index of the CDATA text.
+    pub data_idx: u32
+    /// Typed representation of the character data.
+    pub typed_data: ResValue
+}
+
+/// Streaming event yielded by `AxmlEventIter` (zero heap allocations).
+@derive(Copy)
+pub enum AxmlEvent {
+    StartNamespace(AxmlNamespace),
+    EndNamespace(AxmlNamespace),
+    StartElement(AxmlStartElementView),
+    EndElement(AxmlEndElement),
+    CData(AxmlCData),
+}
+
+// ---------------------------------------------------------------------------
+// AxmlView & AxmlEventIter
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation streaming iterator over all XML events in an `AxmlView`.
+@derive(Copy)
+pub struct AxmlEventIter {
+    priv data: [u8]
+    priv chunks: ChunkIter
+}
+
+/// Advance to the next XML event (`StartNamespace`, `EndNamespace`, `StartElement`,
+/// `EndElement`, or `CData`) with **0 heap allocations**.
+pub fn AxmlEventIter.next(mut it: AxmlEventIter) -> Option<AxmlEvent> fails { AbxmlError } {
+    loop {
+        let .Some(span) = it.chunks.next()? else { return .None }
+        let ct: u16 = span.header.chunk_type
+        if ct == RES_STRING_POOL_TYPE || ct == RES_XML_RESOURCE_MAP_TYPE {
+            continue
+        }
+        if ct < RES_XML_FIRST_CHUNK_TYPE || ct > RES_XML_LAST_CHUNK_TYPE {
+            continue
+        }
+        if span.header.header_size < XML_NODE_HEADER_SIZE {
+            fail .InvalidXmlNode { offset: span.start, chunk_type: ct }
+        }
+        let line_number: u32 = load_u32_le(it.data, span.start + 8u64)
+        let comment_idx: u32 = load_u32_le(it.data, span.start + 12u64)
+        let body_start: u64 = span.body_start
+        let body_len: u64 = span.end - body_start
+
+        if ct == RES_XML_START_NAMESPACE_TYPE {
+            if body_len < 8u64 {
+                fail .InvalidXmlNode { offset: span.start, chunk_type: ct }
+            }
+            let prefix_idx: u32 = load_u32_le(it.data, body_start)
+            let uri_idx: u32 = load_u32_le(it.data, body_start + 4u64)
+            return .Some(.StartNamespace(AxmlNamespace { line_number, comment_idx, prefix_idx, uri_idx }))
+        }
+        if ct == RES_XML_END_NAMESPACE_TYPE {
+            if body_len < 8u64 {
+                fail .InvalidXmlNode { offset: span.start, chunk_type: ct }
+            }
+            let prefix_idx: u32 = load_u32_le(it.data, body_start)
+            let uri_idx: u32 = load_u32_le(it.data, body_start + 4u64)
+            return .Some(.EndNamespace(AxmlNamespace { line_number, comment_idx, prefix_idx, uri_idx }))
+        }
+        if ct == RES_XML_START_ELEMENT_TYPE {
+            if body_len < 20u64 {
+                fail .InvalidXmlNode { offset: span.start, chunk_type: ct }
+            }
+            let namespace_idx: u32 = load_u32_le(it.data, body_start)
+            let name_idx: u32 = load_u32_le(it.data, body_start + 4u64)
+            let attribute_start: u16 = load_u16_le(it.data, body_start + 8u64)
+            let attribute_size: u16 = load_u16_le(it.data, body_start + 10u64)
+            let attribute_count: u16 = load_u16_le(it.data, body_start + 12u64)
+            let id_index: u16 = load_u16_le(it.data, body_start + 14u64)
+            let class_index: u16 = load_u16_le(it.data, body_start + 16u64)
+            let style_index: u16 = load_u16_le(it.data, body_start + 18u64)
+
+            let attr_start_u64: u64 = attribute_start.to_u64()
+            let attr_size_u64: u64 = attribute_size.to_u64()
+            let attr_cnt_u64: u64 = attribute_count.to_u64()
+            if attr_cnt_u64 > 0u64 {
+                if attr_size_u64 < XML_ATTR_SIZE.to_u64()
+                    || attr_start_u64 > body_len
+                    || attr_cnt_u64 * attr_size_u64 > body_len - attr_start_u64
+                {
+                    fail .InvalidXmlNode { offset: span.start, chunk_type: ct }
+                }
+            }
+            let attrs_offset: u64 = body_start + attr_start_u64
+            return .Some(.StartElement(AxmlStartElementView {
+                line_number,
+                comment_idx,
+                namespace_idx,
+                name_idx,
+                attribute_start,
+                attribute_size,
+                attribute_count,
+                id_index,
+                class_index,
+                style_index,
+                data: it.data,
+                attrs_offset,
+            }))
+        }
+        if ct == RES_XML_END_ELEMENT_TYPE {
+            if body_len < 8u64 {
+                fail .InvalidXmlNode { offset: span.start, chunk_type: ct }
+            }
+            let namespace_idx: u32 = load_u32_le(it.data, body_start)
+            let name_idx: u32 = load_u32_le(it.data, body_start + 4u64)
+            return .Some(.EndElement(AxmlEndElement { line_number, comment_idx, namespace_idx, name_idx }))
+        }
+        if ct == RES_XML_CDATA_TYPE {
+            if body_len < 12u64 {
+                fail .InvalidXmlNode { offset: span.start, chunk_type: ct }
+            }
+            let data_idx: u32 = load_u32_le(it.data, body_start)
+            let typed_data: ResValue = ResValue.parse(it.data, body_start + 4u64)?
+            return .Some(.CData(AxmlCData { line_number, comment_idx, data_idx, typed_data }))
+        }
+    }
+}
+
+/// Zero-allocation view of an Android Binary XML (`AXML`, `RES_XML_TYPE = 0x0003`) document.
+@derive(Copy)
+pub struct AxmlView {
+    priv data: [u8]
+    priv header: ResChunkHeader
+    priv pool: StringPoolView
+    priv res_map: ResourceMapView
+    priv events_start: u64
+    priv doc_end: u64
+}
+
+/// Open and validate an in-memory AXML document (`AndroidManifest.xml`, `res/layout/*.xml`, etc.)
+/// with **0 heap allocations**.
+pub fn AxmlView.open(data: [u8]) -> AxmlView fails { AbxmlError } {
+    let hdr: ResChunkHeader = ResChunkHeader.parse(data, 0u64)?
+    if hdr.chunk_type != RES_XML_TYPE {
+        fail .UnexpectedChunkType { expected: RES_XML_TYPE, found: hdr.chunk_type, offset: 0u64 }
+    }
+    let doc_end: u64 = hdr.size.to_u64()
+    let doc_slice: [u8] = data[0u64..doc_end]
+    let it: ChunkIter = ChunkIter.new(doc_slice, hdr.header_size.to_u64(), doc_end)
+
+    let found_pool: Option<StringPoolView> = .None
+    let res_map: ResourceMapView = ResourceMapView.empty()
+    let events_start: u64 = hdr.header_size.to_u64()
+
+    loop {
+        let before: u64 = it.position()
+        let .Some(span) = it.next()? else { break }
+        if span.header.chunk_type == RES_STRING_POOL_TYPE {
+            if found_pool.is_none() {
+                found_pool = .Some(StringPoolView.parse(span.bytes(doc_slice))?)
+                events_start = it.position()
+            }
+        } else if span.header.chunk_type == RES_XML_RESOURCE_MAP_TYPE {
+            res_map = ResourceMapView.parse(span.bytes(doc_slice))?
+            events_start = it.position()
+        } else if span.header.chunk_type >= RES_XML_FIRST_CHUNK_TYPE
+            && span.header.chunk_type <= RES_XML_LAST_CHUNK_TYPE
+        {
+            events_start = before
+            break
+        }
+    }
+
+    let .Some(pool) = found_pool else { fail .MissingStringPool }
+    AxmlView {
+        data: doc_slice,
+        header: hdr,
+        pool,
+        res_map,
+        events_start,
+        doc_end,
+    }
+}
+
+/// Top-level `ResChunkHeader` (`0x0003`).
+@inline(always)
+pub fn AxmlView.header(axml: AxmlView) -> ResChunkHeader {
+    axml.header
+}
+
+/// String pool backing all element names, attribute names, namespaces, and string values.
+@inline(always)
+pub fn AxmlView.strings(axml: AxmlView) -> StringPoolView {
+    axml.pool
+}
+
+/// Optional XML resource map (`RES_XML_RESOURCE_MAP_TYPE = 0x0180`).
+@inline(always)
+pub fn AxmlView.resource_map(axml: AxmlView) -> ResourceMapView {
+    axml.res_map
+}
+
+/// Zero-allocation streaming iterator over all XML events in document order.
+@inline(always)
+pub fn AxmlView.events(axml: AxmlView) -> AxmlEventIter {
+    AxmlEventIter {
+        data: axml.data,
+        chunks: ChunkIter.new(axml.data, axml.events_start, axml.doc_end),
+    }
+}
+
+/// Raw document bytes (`data[0..header.size]`).
+@inline(always)
+pub fn AxmlView.bytes(axml: AxmlView) -> [u8] {
+    axml.data
+}
+
+// ---------------------------------------------------------------------------
+// Human-Readable XML Reconstruction (`axml_to_xml` / `axml_to_xml_with_arsc`)
+// ---------------------------------------------------------------------------
+
+/// Write XML-escaped attribute value bytes into `out`.
+priv fn push_xml_escaped_attr(mut out: std.bytes.Bytes, raw: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else if b == '\t' || b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Write XML-escaped attribute value from a `str` into `out`.
+priv fn push_xml_escaped_attr_str(mut out: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else if b == '\t' || b == '\n' || b == '\r' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+/// Write XML-escaped text content bytes into `out`.
+priv fn push_xml_escaped_text(mut out: std.bytes.Bytes, raw: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i < n {
+        let b: u8 = raw[i]
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_indent(mut out: std.bytes.Bytes, depth: u64) {
+    let i: u64 = 0u64
+    while i < depth {
+        out.push_str("  ")
+        i += 1u64
+    }
+}
+
+priv struct NsBinding {
+    priv prefix: str
+    priv uri: str
+}
+
+priv fn find_ns_prefix(bindings: [NsBinding], uri: str) -> Option<str> {
+    let i: u64 = bindings.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bindings[i].uri == uri {
+            return .Some(bindings[i].prefix.clone())
+        }
+    }
+    .None
+}
+
+priv fn format_attr_value_into(
+    v: ResValue,
+    pool: StringPoolView,
+    arsc: Option<ArscView>,
+    mut out: std.bytes.Bytes,
+) fails { AbxmlError } {
+    match v.kind() {
+        .String => {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            pool.string_at(v.data)?.push_to_bytes(mut tmp)?
+            push_xml_escaped_attr(mut out, tmp.view_of())
+        },
+        .Reference | .DynamicReference => {
+            if v.data == 0u32 {
+                out.push_str("@null")
+            } else {
+                out.push_byte('@')
+                let resolved: bool = false
+                if arsc is .Some(table) {
+                    if table.resolve_resource_id(v.data)? is .Some(res) {
+                        let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                        res.type_name.push_to_bytes(mut tmp)?
+                        tmp.push_byte('/')
+                        res.key_name.push_to_bytes(mut tmp)?
+                        push_xml_escaped_attr(mut out, tmp.view_of())
+                        resolved = true
+                    }
+                }
+                if !resolved {
+                    push_hex32(mut out, v.data)
+                }
+            }
+        },
+        .Attribute | .DynamicAttribute => {
+            out.push_byte('?')
+            let resolved: bool = false
+            if arsc is .Some(table) {
+                if table.resolve_resource_id(v.data)? is .Some(res) {
+                    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                    res.type_name.push_to_bytes(mut tmp)?
+                    tmp.push_byte('/')
+                    res.key_name.push_to_bytes(mut tmp)?
+                    push_xml_escaped_attr(mut out, tmp.view_of())
+                    resolved = true
+                }
+            }
+            if !resolved {
+                push_hex32(mut out, v.data)
+            }
+        },
+        _ => {
+            let buf: [u8; 64] = [0u8; 64]
+            let n: u64 = v.format_scalar_into(mut buf[0u64..64u64])?
+            push_xml_escaped_attr(mut out, buf[0u64..n])
+        },
+    }
+}
+
+/// Render an AXML binary document into readable UTF-8 XML in `out`, optionally resolving
+/// `@0xPPTTEEEE` and `?0xPPTTEEEE` references against `arsc`.
+pub fn axml_render_into(
+    data: [u8],
+    arsc: Option<ArscView>,
+    mut out: std.bytes.Bytes,
+) fails { AbxmlError } {
+    let axml: AxmlView = AxmlView.open(data)?
+    let pool: StringPoolView = axml.strings()
+    let it: AxmlEventIter = axml.events()
+
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n")
+
+    let ns_stack: Vec<NsBinding> = []
+    let pending_ns: Vec<NsBinding> = []
+    let open_tags: Vec<str> = []
+    let has_open_start: bool = false
+    let had_text_child: bool = false
+
+    loop {
+        let .Some(ev) = it.next()? else { break }
+        match ev {
+            .StartNamespace(ns) => {
+                let prefix: str = if ns.prefix_idx == NO_INDEX { "" } else { pool.get_str(ns.prefix_idx)? }
+                let uri: str = if ns.uri_idx == NO_INDEX { "" } else { pool.get_str(ns.uri_idx)? }
+                ns_stack.push(NsBinding { prefix: prefix.clone(), uri: uri.clone() })
+                pending_ns.push(NsBinding { prefix, uri })
+            },
+            .EndNamespace(_) => {
+                if !ns_stack.is_empty() {
+                    ns_stack.truncate(ns_stack.len() - 1u64)
+                }
+            },
+            .StartElement(el) => {
+                let depth: u64 = open_tags.len()
+                if depth >= MAX_XML_DEPTH {
+                    fail .InvalidXmlStructure { depth }
+                }
+                if has_open_start {
+                    out.push_str(">\n")
+                    has_open_start = false
+                }
+                push_indent(mut out, depth)
+                out.push_byte('<')
+
+                let tag_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                if el.namespace_idx != NO_INDEX {
+                    let uri: str = pool.get_str(el.namespace_idx)?
+                    if find_ns_prefix(ns_stack.view_of(), uri) is .Some(pfx) {
+                        if !pfx.is_empty() {
+                            tag_buf.push_str(pfx)
+                            tag_buf.push_byte(':')
+                        }
+                    }
+                }
+                pool.string_at(el.name_idx)?.push_to_bytes(mut tag_buf)?
+                let qname: str = tag_buf.to_str() catch {
+                    std.Malformed { .. } => fail .InvalidUtfEncoding { offset: 0u64 }
+                }
+                out.push_str(qname)
+
+                // Emit pending xmlns declarations on this element.
+                let pi: u64 = 0u64
+                while pi < pending_ns.len() {
+                    out.push_str(" xmlns")
+                    if !pending_ns[pi].prefix.is_empty() {
+                        out.push_byte(':')
+                        out.push_str(pending_ns[pi].prefix)
+                    }
+                    out.push_str("=\"")
+                    push_xml_escaped_attr_str(mut out, pending_ns[pi].uri)
+                    out.push_byte('"')
+                    pi += 1u64
+                }
+                pending_ns.clear()
+
+                // Emit all attributes.
+                let ait: AxmlAttrIter = el.attributes()
+                loop {
+                    let .Some(attr) = ait.next() else { break }
+                    out.push_byte(' ')
+                    if attr.namespace_idx != NO_INDEX {
+                        let a_uri: str = pool.get_str(attr.namespace_idx)?
+                        if find_ns_prefix(ns_stack.view_of(), a_uri) is .Some(pfx) {
+                            if !pfx.is_empty() {
+                                out.push_str(pfx)
+                                out.push_byte(':')
+                            }
+                        } else if a_uri == ANDROID_NAMESPACE_URI {
+                            out.push_str("android:")
+                        }
+                    }
+                    pool.string_at(attr.name_idx)?.push_to_bytes(mut out)?
+                    out.push_str("=\"")
+                    format_attr_value_into(attr.value, pool, arsc, mut out)?
+                    out.push_byte('"')
+                }
+
+                open_tags.push(move qname)
+                has_open_start = true
+                had_text_child = false
+            },
+            .CData(cd) => {
+                if has_open_start {
+                    out.push_byte('>')
+                    has_open_start = false
+                }
+                if cd.data_idx != NO_INDEX {
+                    let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                    pool.string_at(cd.data_idx)?.push_to_bytes(mut tmp)?
+                    push_xml_escaped_text(mut out, tmp.view_of())
+                    had_text_child = true
+                }
+            },
+            .EndElement(_) => {
+                if open_tags.is_empty() {
+                    fail .InvalidXmlStructure { depth: 0u64 }
+                }
+                let last_idx: u64 = open_tags.len() - 1u64
+                let qname: str = open_tags[last_idx].clone()
+                open_tags.truncate(last_idx)
+                let depth: u64 = open_tags.len()
+                if has_open_start {
+                    out.push_str("/>\n")
+                    has_open_start = false
+                } else {
+                    if !had_text_child {
+                        push_indent(mut out, depth)
+                    }
+                    out.push_str("</")
+                    out.push_str(qname)
+                    out.push_str(">\n")
+                }
+                had_text_child = false
+            },
+        }
+    }
+    if has_open_start {
+        out.push_str("/>\n")
+    }
+}
+
+/// Decode an AXML binary document into a readable UTF-8 XML string (without ARSC resolution).
+pub fn axml_to_xml(data: [u8]) -> str fails { AbxmlError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    axml_render_into(data, .None, mut out)?
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidUtfEncoding { offset: 0u64 } }
+}
+
+/// Decode an AXML binary document into a readable UTF-8 XML string, resolving resource
+/// references (`@0xPPTTEEEE`) against `arsc`.
+pub fn axml_to_xml_with_arsc(data: [u8], arsc: ArscView) -> str fails { AbxmlError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len())
+    axml_render_into(data, .Some(arsc), mut out)?
+    out.to_str() catch { std.Malformed { .. } => fail .InvalidUtfEncoding { offset: 0u64 } }
+}

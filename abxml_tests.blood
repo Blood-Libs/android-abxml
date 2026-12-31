@@ -1,0 +1,783 @@
+/// Unit, integration, round-trip, and negative-case tests for `android_abxml`.
+namespace android_abxml
+
+// ---------------------------------------------------------------------------
+// 1. Chunk Framing & ResChunkHeader Tests
+// ---------------------------------------------------------------------------
+
+test "chunk_header_parse_and_chunk_iter" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Chunk 1: RES_NULL_TYPE (8B)
+    buf.push_u16_le(RES_NULL_TYPE)
+    buf.push_u16_le(8u16)
+    buf.push_u32_le(8u32)
+    // Chunk 2: RES_XML_RESOURCE_MAP_TYPE (16B = 8B hdr + 2 u32 IDs)
+    buf.push_u16_le(RES_XML_RESOURCE_MAP_TYPE)
+    buf.push_u16_le(8u16)
+    buf.push_u32_le(16u32)
+    buf.push_u32_le(0x0101_0003u32)
+    buf.push_u32_le(0x0101_00d0u32)
+    let raw: Vec<u8> = std.bytes.Bytes.into_vec(move buf)
+
+    let it: ChunkIter = ChunkIter.new(raw.view_of(), 0u64, raw.len())
+    assert it.remaining_bytes() == 24u64
+    let .Some(c1) = it.next()? else { assert false; return }
+    assert c1.header.kind() == .Null
+    assert c1.header.body_size() == 0u64
+    assert c1.start == 0u64 && c1.end == 8u64
+
+    let .Some(c2) = it.next()? else { assert false; return }
+    assert c2.header.kind() == .XmlResourceMap
+    assert c2.header.body_size() == 8u64
+    assert c2.start == 8u64 && c2.end == 24u64
+    let rm: ResourceMapView = ResourceMapView.parse(c2.bytes(raw.view_of()))?
+    assert rm.len() == 2u32
+    assert rm.get(0u32) == .Some(0x0101_0003u32)
+    assert rm.get(1u32) == .Some(0x0101_00d0u32)
+    assert rm.get(2u32) == .None
+    assert rm.find_index(0x0101_00d0u32) == .Some(1u32)
+    assert rm.find_index(0x7f01_0000u32) == .None
+
+    assert it.next()?.is_none()
+}
+
+test "chunk_header_rejects_malformed_sizes" {
+    // Truncated (< 8B)
+    let r1: Result<ResChunkHeader, AbxmlError> = try ResChunkHeader.parse([0x01u8, 0x00u8, 0x08u8], 0u64)
+    assert r1.is_err()
+
+    // header_size < 8
+    let bad_hs: [u8; 8] = [0x01u8, 0x00u8, 0x04u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8]
+    let r2: Result<ResChunkHeader, AbxmlError> = try ResChunkHeader.parse(bad_hs, 0u64)
+    assert r2.is_err()
+
+    // size < header_size
+    let bad_sz: [u8; 12] = [0x01u8, 0x00u8, 0x0Cu8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8]
+    let r3: Result<ResChunkHeader, AbxmlError> = try ResChunkHeader.parse(bad_sz, 0u64)
+    assert r3.is_err()
+
+    // size extends past container
+    let past_eof: [u8; 8] = [0x01u8, 0x00u8, 0x08u8, 0x00u8, 0xFFu8, 0x00u8, 0x00u8, 0x00u8]
+    let r4: Result<ResChunkHeader, AbxmlError> = try ResChunkHeader.parse(past_eof, 0u64)
+    assert r4.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 2. StringPool UTF-8, UTF-16LE, Long Strings, CESU-8 & Style Spans
+// ---------------------------------------------------------------------------
+
+test "string_pool_utf8_short_multibyte_and_long_over_127" {
+    let b: StringPoolBuilder = StringPoolBuilder.new_utf8()
+    b.set_sorted(true)
+
+    let long_s: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 180u64 {
+        long_s.push_byte('a' + (i % 26u64).to_u8())
+        i += 1u64
+    }
+    let long_str: str = long_s.to_str()?
+
+    let i0: u32 = b.intern("")
+    let i1: u32 = b.intern("android")
+    let i2: u32 = b.intern("Café & 日本語 😀")
+    let i3: u32 = b.intern(long_str)
+    let i1_dup: u32 = b.intern("android")
+    assert i0 == 0u32 && i1 == 1u32 && i2 == 2u32 && i3 == 3u32 && i1_dup == 1u32
+
+    let raw: Vec<u8> = b.finish()?
+    let pool: StringPoolView = StringPoolView.parse(raw.view_of())?
+    assert pool.len() == 4u32
+    assert pool.is_utf8()
+    assert pool.is_sorted()
+    assert pool.get_str(0u32)? == ""
+    assert pool.get_str(1u32)? == "android"
+    assert pool.get_str(2u32)? == "Café & 日本語 😀"
+    assert pool.get_str(3u32)? == long_str
+    assert pool.string_at(1u32)?.is_direct_utf8()
+    assert pool.string_at(1u32)?.equals_str("android")
+    assert !pool.string_at(1u32)?.equals_str("android2")
+    assert pool.find("Café & 日本語 😀") == .Some(2u32)
+    assert pool.find("missing") == .None
+
+    let oob: Result<StringEntryView, AbxmlError> = try pool.string_at(4u32)
+    assert oob.is_err()
+}
+
+test "string_pool_utf8_cesu8_surrogate_pair_decoding" {
+    // Hand-craft a UTF-8 pool containing a 6-byte CESU-8 surrogate pair for U+1F600 (😀):
+    // High surrogate U+D83D -> ED A0 BD, Low surrogate U+DE00 -> ED B8 80.
+    let raw_str: [u8; 8] = ['a', 0xEDu8, 0xA0u8, 0xBDu8, 0xEDu8, 0xB8u8, 0x80u8, 'b']
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_byte(4u8) // UTF-16 code units: 'a' + hi + lo + 'b' = 4
+    body.push_byte(8u8) // CESU-8 byte len = 8
+    body.push_bytes(raw_str)
+    body.push_byte(0u8)
+    // Pad to 4 bytes (11 -> 12)
+    body.push_byte(0u8)
+
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    let strings_start: u32 = 32u32 // 28 + 4
+    chunk.push_u16_le(RES_STRING_POOL_TYPE)
+    chunk.push_u16_le(28u16)
+    chunk.push_u32_le(strings_start + body.len().to_u32())
+    chunk.push_u32_le(1u32)
+    chunk.push_u32_le(0u32)
+    chunk.push_u32_le(STRING_POOL_UTF8_FLAG)
+    chunk.push_u32_le(strings_start)
+    chunk.push_u32_le(0u32)
+    chunk.push_u32_le(0u32) // offset[0]
+    chunk.push_bytes(body.view_of())
+
+    let pool: StringPoolView = StringPoolView.parse(chunk.view_of())?
+    let sv: StringEntryView = pool.string_at(0u32)?
+    assert sv.is_utf8()
+    assert !sv.is_direct_utf8()
+    assert sv.to_str()? == "a😀b"
+    assert sv.equals_str("a😀b")
+}
+
+test "string_pool_utf16_ascii_non_ascii_surrogates_and_long_4byte_len" {
+    let b: StringPoolBuilder = StringPoolBuilder.new_utf16()
+    let _ = b.intern("android:label")
+    let _ = b.intern("Привет 日本語 café")
+    let _ = b.intern("a😀b🚀c")
+    let _ = b.intern("")
+    // Construct a string with > 32,767 UTF-16 code units (32,770 chars) to exercise 4-byte UTF-16 length!
+    let huge: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32770u64)
+    let k: u64 = 0u64
+    while k < 32770u64 {
+        huge.push_byte(if (k & 1u64) == 0u64 { 'x' } else { 'y' })
+        k += 1u64
+    }
+    let huge_str: str = huge.to_str()?
+    let _ = b.intern(huge_str)
+
+    let raw: Vec<u8> = b.finish()?
+    let pool: StringPoolView = StringPoolView.parse(raw.view_of())?
+    assert !pool.is_utf8()
+    assert pool.len() == 5u32
+    assert pool.get_str(0u32)? == "android:label"
+    assert pool.string_at(0u32)?.equals_str("android:label")
+    assert pool.get_str(1u32)? == "Привет 日本語 café"
+    assert pool.get_str(2u32)? == "a😀b🚀c"
+    assert pool.get_str(3u32)? == ""
+    let got_huge: str = pool.get_str(4u32)?
+    assert got_huge.len() == 32770u64
+    assert got_huge.byte(0u64) == 'x'
+    assert got_huge.byte(32769u64) == 'y'
+}
+
+test "string_pool_utf16_rejects_unpaired_surrogates" {
+    let bad_hi: [u8; 4] = ['a', 0x00u8, 0x3Du8, 0xD8u8]
+    let out: [u8; 16] = [0u8; 16]
+    let r1: Result<u64, AbxmlError> = try decode_utf16le_into(bad_hi, mut out[0u64..16u64])
+    assert r1.is_err()
+
+    let bad_lo: [u8; 4] = [0x00u8, 0xDCu8, 'b', 0x00u8]
+    let r2: Result<u64, AbxmlError> = try decode_utf16le_into(bad_lo, mut out[0u64..16u64])
+    assert r2.is_err()
+}
+
+test "string_pool_style_spans_roundtrip" {
+    let b: StringPoolBuilder = StringPoolBuilder.new_utf8()
+    let idx0: u32 = b.push_raw("Hello Bold Italic World")
+    let idx1: u32 = b.push_raw("Plain")
+    b.set_styles(idx0, [
+        StyleSpanSpec { tag: "b", first_char: 6u32, last_char: 9u32 },
+        StyleSpanSpec { tag: "i", first_char: 11u32, last_char: 16u32 },
+    ])
+    let raw: Vec<u8> = b.finish()?
+    let pool: StringPoolView = StringPoolView.parse(raw.view_of())?
+    assert pool.style_count() == 1u32
+    assert pool.get_str(idx0)? == "Hello Bold Italic World"
+
+    let spans: StringSpanIter = pool.style_spans(idx0)?
+    let .Some(s1) = spans.next()? else { assert false; return }
+    assert pool.get_str(s1.name_idx)? == "b"
+    assert s1.first_char == 6u32 && s1.last_char == 9u32
+    let .Some(s2) = spans.next()? else { assert false; return }
+    assert pool.get_str(s2.name_idx)? == "i"
+    assert s2.first_char == 11u32 && s2.last_char == 16u32
+    assert spans.next()?.is_none()
+
+    // Index beyond style_count yields empty iterator.
+    let empty_spans: StringSpanIter = pool.style_spans(idx1)?
+    assert empty_spans.next()?.is_none()
+}
+
+test "string_pool_empty_roundtrip" {
+    let b: StringPoolBuilder = StringPoolBuilder.new_utf8()
+    let raw: Vec<u8> = b.finish()?
+    let pool: StringPoolView = StringPoolView.parse(raw.view_of())?
+    assert pool.is_empty()
+    assert pool.len() == 0u32
+    assert pool.style_count() == 0u32
+}
+
+// ---------------------------------------------------------------------------
+// 3. ResValue All Types Tests
+// ---------------------------------------------------------------------------
+
+test "res_value_null_reference_attribute_string" {
+    assert ResValue.null_undefined().format_scalar()? == "@null"
+    assert ResValue.null_empty().format_scalar()? == "@empty"
+    assert ResValue.reference(0u32).format_scalar()? == "@null"
+    assert ResValue.reference(0x7f01_0000u32).format_scalar()? == "@7f010000"
+    assert ResValue.new(TYPE_DYNAMIC_REFERENCE, 0x7f02_000au32).format_scalar()? == "@7f02000a"
+    assert ResValue.attribute(0x7f03_0001u32).format_scalar()? == "?7f030001"
+    assert ResValue.new(TYPE_DYNAMIC_ATTRIBUTE, 0x0101_0030u32).format_scalar()? == "?01010030"
+    assert ResValue.string_ref(42u32).format_scalar()? == "@string/42"
+}
+
+test "res_value_ints_booleans_and_all_four_color_types" {
+    assert ResValue.int_dec(0i32).format_scalar()? == "0"
+    assert ResValue.int_dec(123456i32).format_scalar()? == "123456"
+    assert ResValue.int_dec(-42i32).format_scalar()? == "-42"
+    assert ResValue.int_dec(-2147483648i32).format_scalar()? == "-2147483648"
+    assert ResValue.int_hex(0x0000_00ffu32).format_scalar()? == "0x000000ff"
+    assert ResValue.int_hex(0xdead_beefu32).format_scalar()? == "0xdeadbeef"
+    assert ResValue.boolean(true).as_bool()
+    assert !ResValue.boolean(false).as_bool()
+    assert ResValue.boolean(true).format_scalar()? == "true"
+    assert ResValue.boolean(false).format_scalar()? == "false"
+    assert ResValue.color_argb8(0xff11_2233u32).format_scalar()? == "#ff112233"
+    assert ResValue.color_rgb8(0x00aa_bbccu32).format_scalar()? == "#00aabbcc"
+    assert ResValue.color_argb4(0xff00_ff00u32).format_scalar()? == "#ff00ff00"
+    assert ResValue.color_rgb4(0x0012_3456u32).format_scalar()? == "#00123456"
+}
+
+test "res_value_floats_exact_compact_formatting" {
+    assert ResValue.float_val(0.0f32).format_scalar()? == "0"
+    assert ResValue.float_val(1.0f32).format_scalar()? == "1"
+    assert ResValue.float_val(2.0f32).format_scalar()? == "2"
+    assert ResValue.float_val(0.5f32).format_scalar()? == "0.5"
+    assert ResValue.float_val(1.5f32).format_scalar()? == "1.5"
+    assert ResValue.float_val(0.25f32).format_scalar()? == "0.25"
+    assert ResValue.float_val(0.75f32).format_scalar()? == "0.75"
+    assert ResValue.float_val(-1.5f32).format_scalar()? == "-1.5"
+}
+
+test "res_value_dimensions_all_units_and_radices_positive_and_negative" {
+    assert ResValue.dimension(complex_encode(16i32, COMPLEX_RADIX_23P0, COMPLEX_UNIT_DIP)).format_scalar()? == "16dip"
+    assert ResValue.dimension(complex_encode(14i32, COMPLEX_RADIX_23P0, COMPLEX_UNIT_SP)).format_scalar()? == "14sp"
+    assert ResValue.dimension(complex_encode(2i32, COMPLEX_RADIX_23P0, COMPLEX_UNIT_PX)).format_scalar()? == "2px"
+    assert ResValue.dimension(complex_encode(12i32, COMPLEX_RADIX_23P0, COMPLEX_UNIT_PT)).format_scalar()? == "12pt"
+    assert ResValue.dimension(complex_encode(1i32, COMPLEX_RADIX_23P0, COMPLEX_UNIT_IN)).format_scalar()? == "1in"
+    assert ResValue.dimension(complex_encode(25i32, COMPLEX_RADIX_23P0, COMPLEX_UNIT_MM)).format_scalar()? == "25mm"
+    // Negative mantissa (-16dip)
+    assert ResValue.dimension(complex_encode(-16i32, COMPLEX_RADIX_23P0, COMPLEX_UNIT_DIP)).format_scalar()? == "-16dip"
+    // RADIX_16P7: 192 / 128 = 1.5dip
+    assert ResValue.dimension(complex_encode(192i32, COMPLEX_RADIX_16P7, COMPLEX_UNIT_DIP)).format_scalar()? == "1.5dip"
+    // RADIX_8P15: 16384 / 32768 = 0.5sp
+    assert ResValue.dimension(complex_encode(16384i32, COMPLEX_RADIX_8P15, COMPLEX_UNIT_SP)).format_scalar()? == "0.5sp"
+    // RADIX_0P23: 2097152 / 8388608 = 0.25in
+    assert ResValue.dimension(complex_encode(2097152i32, COMPLEX_RADIX_0P23, COMPLEX_UNIT_IN)).format_scalar()? == "0.25in"
+    // Invalid unit (6) must fail
+    let bad: Result<str, AbxmlError> = try ResValue.dimension(complex_encode(10i32, 0u8, 6u8)).format_scalar()
+    assert bad.is_err()
+}
+
+test "res_value_fractions_base_and_parent" {
+    assert ResValue.fraction(complex_encode(1i32, COMPLEX_RADIX_23P0, COMPLEX_UNIT_FRACTION)).format_scalar()? == "100%"
+    assert ResValue.fraction(complex_encode(2i32, COMPLEX_RADIX_23P0, COMPLEX_UNIT_FRACTION_PARENT)).format_scalar()? == "200%p"
+    // RADIX_16P7: 64 / 128 * 100 = 50%
+    assert ResValue.fraction(complex_encode(64i32, COMPLEX_RADIX_16P7, COMPLEX_UNIT_FRACTION)).format_scalar()? == "50%"
+    // Negative fraction (-25%p)
+    assert ResValue.fraction(complex_encode(-32i32, COMPLEX_RADIX_16P7, COMPLEX_UNIT_FRACTION_PARENT)).format_scalar()? == "-25%p"
+    // Invalid fraction unit (2) must fail
+    let bad: Result<str, AbxmlError> = try ResValue.fraction(complex_encode(1i32, 0u8, 2u8)).format_scalar()
+    assert bad.is_err()
+}
+
+test "res_value_buffer_too_small_error" {
+    let tiny: [u8; 3] = [0u8; 3]
+    let r: Result<u64, AbxmlError> = try ResValue.color_argb8(0xff11_2233u32).format_scalar_into(mut tiny[0u64..3u64])
+    assert r.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// 4. AXML Binary XML Decoding, Resource Map, CDATA & axml_to_xml Tests
+// ---------------------------------------------------------------------------
+
+priv fn build_sample_manifest(utf8: bool) -> Vec<u8> fails { AbxmlError } {
+    let w: AxmlWriter = if utf8 { AbxmlWriter.axml() } else { AbxmlWriter.axml_utf16() }
+    w.register_resource_id("versionCode", 0x0101_021bu32)
+    w.register_resource_id("versionName", 0x0101_021cu32)
+    w.register_resource_id("minSdkVersion", 0x0101_020cu32)
+    w.register_resource_id("targetSdkVersion", 0x0101_0270u32)
+    w.register_resource_id("label", 0x0101_0001u32)
+    w.register_resource_id("name", 0x0101_0003u32)
+
+    w.start_namespace("android", ANDROID_NAMESPACE_URI, 1u32)
+    w.start_element(.None, "manifest", [
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "versionCode", value: .IntDec(42i32) },
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "versionName", value: .String("2.4.0") },
+        AxmlAttrSpec { ns_uri: .None, name: "package", value: .String("com.example.demoapp") },
+    ], 2u32)
+    w.start_element(.None, "uses-sdk", [
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "minSdkVersion", value: .IntDec(24i32) },
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "targetSdkVersion", value: .IntDec(35i32) },
+    ], 3u32)
+    w.end_element(.None, "uses-sdk", 3u32)
+    w.start_element(.None, "application", [
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "label", value: .Reference(0x7f01_0000u32) },
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "allowBackup", value: .Boolean(true) },
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "themeColor", value: .ColorArgb8(0xff33_6699u32) },
+    ], 4u32)
+    w.start_element(.None, "activity", [
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "name", value: .String(".MainActivity") },
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "exported", value: .Boolean(true) },
+    ], 5u32)
+    w.end_element(.None, "activity", 5u32)
+    w.end_element(.None, "application", 6u32)
+    w.end_element(.None, "manifest", 7u32)
+    w.end_namespace("android", ANDROID_NAMESPACE_URI, 7u32)
+    w.finish()?
+}
+
+test "axml_manifest_utf8_roundtrip_and_xml_render" {
+    let raw: Vec<u8> = build_sample_manifest(true)?
+    let axml: AxmlView = AxmlView.open(raw.view_of())?
+    assert axml.strings().is_utf8()
+    assert axml.resource_map().len() == 6u32
+    assert axml.resource_map().get(0u32) == .Some(0x0101_021bu32)
+    assert axml.resource_map().find_index(0x0101_0003u32) == .Some(5u32)
+
+    let ev_it: AxmlEventIter = axml.events()
+    let ns_starts: u32 = 0u32
+    let el_starts: u32 = 0u32
+    let attr_total: u32 = 0u32
+    loop {
+        let .Some(ev) = ev_it.next()? else { break }
+        match ev {
+            .StartNamespace(ns) => {
+                ns_starts += 1u32
+                assert axml.strings().get_str(ns.prefix_idx)? == "android"
+                assert axml.strings().get_str(ns.uri_idx)? == ANDROID_NAMESPACE_URI
+            },
+            .StartElement(el) => {
+                el_starts += 1u32
+                let ait: AxmlAttrIter = el.attributes()
+                loop {
+                    let .Some(_) = ait.next() else { break }
+                    attr_total += 1u32
+                }
+            },
+            .EndNamespace(_) | .EndElement(_) | .CData(_) => (),
+        }
+    }
+    assert ns_starts == 1u32
+    assert el_starts == 4u32
+    assert attr_total == 10u32
+
+    let xml: str = axml_to_xml(raw.view_of())?
+    assert xml.contains("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
+    assert xml.contains("xmlns:android=\"http://schemas.android.com/apk/res/android\"")
+    assert xml.contains("android:versionCode=\"42\"")
+    assert xml.contains("android:versionName=\"2.4.0\"")
+    assert xml.contains("package=\"com.example.demoapp\"")
+    assert xml.contains("android:label=\"@7f010000\"")
+    assert xml.contains("android:allowBackup=\"true\"")
+    assert xml.contains("android:themeColor=\"#ff336699\"")
+    assert xml.contains("android:name=\".MainActivity\"")
+}
+
+test "axml_manifest_utf16_roundtrip_matches_utf8_xml" {
+    let raw8: Vec<u8> = build_sample_manifest(true)?
+    let raw16: Vec<u8> = build_sample_manifest(false)?
+    let axml16: AxmlView = AxmlView.open(raw16.view_of())?
+    assert !axml16.strings().is_utf8()
+    let xml8: str = axml_to_xml(raw8.view_of())?
+    let xml16: str = axml_to_xml(raw16.view_of())?
+    assert xml8 == xml16
+}
+
+test "axml_cdata_and_xml_escaping_roundtrip" {
+    let w: AxmlWriter = AxmlWriter.new()
+    w.start_element(.None, "network-security-config", [], 1u32)
+    w.start_element(.None, "domain-config", [
+        AxmlAttrSpec { ns_uri: .None, name: "note", value: .String("A & B <\"quoted\"> 'ok'\nline2") },
+    ], 2u32)
+    w.start_element(.None, "domain", [], 3u32)
+    w.cdata("api.example.com & <internal>", 3u32)
+    w.end_element(.None, "domain", 3u32)
+    w.end_element(.None, "domain-config", 4u32)
+    w.end_element(.None, "network-security-config", 5u32)
+
+    let raw: Vec<u8> = w.finish()?
+    let xml: str = axml_to_xml(raw.view_of())?
+    assert xml.contains("note=\"A &amp; B &lt;&quot;quoted&quot;&gt; &apos;ok&apos; line2\"")
+    assert xml.contains("<domain>api.example.com &amp; &lt;internal&gt;</domain>")
+}
+
+test "axml_attribute_at_random_access_and_all_typed_values" {
+    let w: AxmlWriter = AxmlWriter.new()
+    w.start_element(.None, "View", [
+        AxmlAttrSpec { ns_uri: .None, name: "a_null", value: .NullEmpty },
+        AxmlAttrSpec { ns_uri: .None, name: "a_ref", value: .Reference(0x7f01_0002u32) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_attr", value: .Attribute(0x7f03_0004u32) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_str", value: .String("hello") },
+        AxmlAttrSpec { ns_uri: .None, name: "a_flt", value: .Float(1.5f32) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_dim", value: .Dimension(complex_encode(24i32, 0u8, COMPLEX_UNIT_DIP)) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_frc", value: .Fraction(complex_encode(1i32, 0u8, COMPLEX_UNIT_FRACTION)) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_dec", value: .IntDec(-7i32) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_hex", value: .IntHex(0x0000_00abu32) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_bool", value: .Boolean(false) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_c8", value: .ColorArgb8(0x80ff_0044u32) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_r8", value: .ColorRgb8(0x0022_4466u32) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_c4", value: .ColorArgb4(0xffaa_bbccu32) },
+        AxmlAttrSpec { ns_uri: .None, name: "a_r4", value: .ColorRgb4(0x0011_2233u32) },
+    ], 1u32)
+    w.end_element(.None, "View", 2u32)
+
+    let raw: Vec<u8> = w.finish()?
+    let axml: AxmlView = AxmlView.open(raw.view_of())?
+    let ev_it: AxmlEventIter = axml.events()
+    let .Some(.StartElement(el)) = ev_it.next()? else { assert false; return }
+    assert el.attribute_count == 14u16
+    assert el.attribute_at(14u16).is_none()
+
+    let .Some(a5) = el.attribute_at(5u16) else { assert false; return }
+    assert axml.strings().get_str(a5.name_idx)? == "a_dim"
+    assert a5.value.kind() == .Dimension
+    assert a5.value.format_scalar()? == "24dip"
+
+    let .Some(a10) = el.attribute_at(10u16) else { assert false; return }
+    assert axml.strings().get_str(a10.name_idx)? == "a_c8"
+    assert a10.value.kind() == .IntColorArgb8
+    assert a10.value.format_scalar()? == "#80ff0044"
+}
+
+// ---------------------------------------------------------------------------
+// 5. ARSC Resource Table, Bags, Configs, Sparse/Offset16/Compact & Resolution
+// ---------------------------------------------------------------------------
+
+priv fn build_sample_arsc(utf8: bool) -> Vec<u8> fails { AbxmlError } {
+    let w: ArscWriter = if utf8 { AbxmlWriter.arsc() } else { AbxmlWriter.arsc_utf16() }
+    let en_us: ResTableConfig = ResTableConfig.with_qualifiers("en", "US", 480u16, 33u16)
+    w.add_package(ArscPackageSpec {
+        id: 0x7fu32,
+        name: "com.example.demoapp",
+        types: [
+            ArscTypeSpec {
+                type_id: 1u8,
+                name: "string",
+                spec_flags: [0x0000_0004u32, 0u32, 0u32],
+                configs: [
+                    TypeConfigSpec {
+                        config: ResTableConfig.default_config(),
+                        sparse: false,
+                        entries: [
+                            .Simple { key: "app_name", flags: ENTRY_FLAG_PUBLIC, value: .String("Demo App") },
+                            .Simple { key: "welcome", flags: 0u16, value: .String("Olá, Mundo!") },
+                            .Simple { key: "alias_name", flags: 0u16, value: .Reference(0x7f01_0000u32) },
+                        ],
+                    },
+                    TypeConfigSpec {
+                        config: en_us,
+                        sparse: false,
+                        entries: [
+                            .Simple { key: "app_name", flags: ENTRY_FLAG_PUBLIC, value: .String("Demo App US") },
+                            .NoEntry,
+                            .NoEntry,
+                        ],
+                    },
+                ],
+            },
+            ArscTypeSpec {
+                type_id: 2u8,
+                name: "color",
+                spec_flags: [0u32, 0u32],
+                configs: [
+                    TypeConfigSpec {
+                        config: ResTableConfig.default_config(),
+                        sparse: false,
+                        entries: [
+                            .Simple { key: "primary", flags: ENTRY_FLAG_PUBLIC, value: .ColorArgb8(0xff1e_88e5u32) },
+                            .Simple { key: "accent", flags: 0u16, value: .ColorRgb8(0x00ff_6f00u32) },
+                        ],
+                    },
+                ],
+            },
+            ArscTypeSpec {
+                type_id: 3u8,
+                name: "style",
+                spec_flags: [0u32],
+                configs: [
+                    TypeConfigSpec {
+                        config: ResTableConfig.default_config(),
+                        sparse: false,
+                        entries: [
+                            .Complex {
+                                key: "AppTheme",
+                                flags: ENTRY_FLAG_PUBLIC,
+                                parent: 0x0103_0224u32,
+                                items: [
+                                    ArscMapItemSpec { name_res_id: 0x0101_0098u32, value: .Reference(0x7f02_0000u32) },
+                                    ArscMapItemSpec { name_res_id: 0x0101_0095u32, value: .Dimension(complex_encode(16i32, 0u8, COMPLEX_UNIT_SP)) },
+                                    ArscMapItemSpec { name_res_id: 0x0101_00d4u32, value: .ColorArgb8(0xffff_ffffu32) },
+                                ],
+                            },
+                        ],
+                    },
+                ],
+            },
+            ArscTypeSpec {
+                type_id: 4u8,
+                name: "dimen",
+                spec_flags: [0u32, 0u32, 0u32, 0u32, 0u32],
+                configs: [
+                    TypeConfigSpec {
+                        config: ResTableConfig.default_config(),
+                        sparse: true,
+                        entries: [
+                            .NoEntry,
+                            .Simple { key: "pad_sm", flags: 0u16, value: .Dimension(complex_encode(8i32, 0u8, COMPLEX_UNIT_DIP)) },
+                            .NoEntry,
+                            .NoEntry,
+                            .Simple { key: "pad_lg", flags: 0u16, value: .Dimension(complex_encode(24i32, 0u8, COMPLEX_UNIT_DIP)) },
+                        ],
+                    },
+                ],
+            },
+        ],
+    })
+    w.finish()?
+}
+
+test "arsc_full_roundtrip_packages_types_bags_configs_and_resolution" {
+    let raw: Vec<u8> = build_sample_arsc(true)?
+    let arsc: ArscView = ArscView.open(raw.view_of())?
+    assert arsc.package_count() == 1u32
+    assert arsc.global_strings().is_utf8()
+
+    let .Some(pkg) = arsc.package_by_id(0x7fu8)? else { assert false; return }
+    assert pkg.package_id() == 0x7fu8
+    assert pkg.name()? == "com.example.demoapp"
+
+    // TypeSpec iteration
+    let ts_it: PackageTypeSpecIter = pkg.type_specs()
+    let ts_cnt: u32 = 0u32
+    loop {
+        let .Some(ts) = ts_it.next()? else { break }
+        ts_cnt += 1u32
+        if ts.type_id == 1u8 {
+            assert ts.entry_count == 3u32
+            assert ts.flag_at(0u32)? == 0x0000_0004u32
+        }
+    }
+    assert ts_cnt == 4u32
+
+    // Resource ID resolution & chained reference following
+    assert arsc.resource_name(0x7f01_0000u32)? == .Some("string/app_name")
+    assert arsc.resource_value_str(0x7f01_0000u32)? == .Some("Demo App")
+    assert arsc.resource_value_str(0x7f01_0001u32)? == .Some("Olá, Mundo!")
+    // Chained TYPE_REFERENCE: 0x7f010002 -> 0x7f010000 ("Demo App")
+    assert arsc.resource_value_str(0x7f01_0002u32)? == .Some("Demo App")
+    assert arsc.resource_name(0x7f02_0000u32)? == .Some("color/primary")
+    assert arsc.resource_value_str(0x7f02_0000u32)? == .Some("#ff1e88e5")
+
+    // Complex/bag entry (style/AppTheme = 0x7f030000)
+    let .Some(r_style) = arsc.resolve_resource_id(0x7f03_0000u32)? else { assert false; return }
+    assert r_style.type_name.equals_str("style")
+    assert r_style.key_name.equals_str("AppTheme")
+    match r_style.entry {
+        .Complex(bag) => {
+            assert bag.parent == 0x0103_0224u32
+            assert bag.count == 3u32
+            let mit: ResTableMapIter = bag.items()
+            let .Some(m0) = mit.next() else { assert false; return }
+            assert m0.name == 0x0101_0098u32 && m0.value.data == 0x7f02_0000u32
+            let .Some(m1) = mit.next() else { assert false; return }
+            assert m1.name == 0x0101_0095u32 && m1.value.format_scalar()? == "16sp"
+            let .Some(m2) = mit.next() else { assert false; return }
+            assert m2.name == 0x0101_00d4u32 && m2.value.format_scalar()? == "#ffffffff"
+            assert mit.next().is_none()
+        },
+        .Simple(_) => assert false,
+    }
+
+    // Sparse type lookup (type 4 = "dimen": IDs 1 and 4 present, 0/2/3 absent)
+    assert arsc.resolve_resource_id(0x7f04_0000u32)?.is_none()
+    assert arsc.resource_name(0x7f04_0001u32)? == .Some("dimen/pad_sm")
+    assert arsc.resource_value_str(0x7f04_0001u32)? == .Some("8dip")
+    assert arsc.resolve_resource_id(0x7f04_0002u32)?.is_none()
+    assert arsc.resource_name(0x7f04_0004u32)? == .Some("dimen/pad_lg")
+    assert arsc.resource_value_str(0x7f04_0004u32)? == .Some("24dip")
+
+    // Specific qualifier lookup (en-rUS, xxhdpi = 480, v33)
+    let en_us: ResTableConfig = ResTableConfig.with_qualifiers("en", "US", 480u16, 33u16)
+    assert en_us.language() == "en"
+    assert en_us.country() == "US"
+    assert en_us.density() == 480u16
+    assert en_us.sdk_version() == 33u16
+    assert !en_us.is_default()
+    let .Some(m_us) = pkg.find_entry_for_config(1u8, 0u16, en_us)? else { assert false; return }
+    assert m_us.config.language() == "en"
+    match m_us.entry {
+        .Simple(s) => assert arsc.global_strings().get_str(s.value.data)? == "Demo App US",
+        .Complex(_) => assert false,
+    }
+
+    // Reverse lookup find_resource_id
+    assert arsc.find_resource_id("string", "welcome")? == .Some(0x7f01_0001u32)
+    assert arsc.find_resource_id("dimen", "pad_lg")? == .Some(0x7f04_0004u32)
+    assert arsc.find_resource_id("string", "nonexistent")? == .None
+}
+
+test "arsc_utf16_roundtrip_and_axml_to_xml_with_arsc_resolution" {
+    let arsc_raw: Vec<u8> = build_sample_arsc(false)?
+    let arsc: ArscView = ArscView.open(arsc_raw.view_of())?
+    assert !arsc.global_strings().is_utf8()
+    assert arsc.resource_value_str(0x7f01_0000u32)? == .Some("Demo App")
+
+    let manifest_raw: Vec<u8> = build_sample_manifest(true)?
+    let resolved_xml: str = axml_to_xml_with_arsc(manifest_raw.view_of(), arsc)?
+    assert resolved_xml.contains("android:label=\"@string/app_name\"")
+    assert !resolved_xml.contains("@7f010000")
+}
+
+test "arsc_offset16_and_compact_entry_decoding" {
+    // Hand-craft a ResTable_type chunk with TYPE_FLAG_OFFSET16 + ENTRY_FLAG_COMPACT entry.
+    let entries_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Compact entry at offset 0 (shifted offset16 = 0):
+    // key = 0 (u16), flags = ENTRY_FLAG_COMPACT | (TYPE_INT_DEC << 8), data = 777
+    entries_buf.push_u16_le(0u16)
+    entries_buf.push_u16_le(ENTRY_FLAG_COMPACT | (TYPE_INT_DEC.to_u16() << 8u16))
+    entries_buf.push_u32_le(777u32)
+
+    let tc: std.bytes.Bytes = std.bytes.Bytes.new()
+    let header_size: u16 = 84u16 // 20 + 64 config
+    // 2 entries * 2B = 4B offsets table
+    let entries_start: u32 = 88u32
+    let total_size: u32 = entries_start + entries_buf.len().to_u32()
+    tc.push_u16_le(RES_TABLE_TYPE_TYPE)
+    tc.push_u16_le(header_size)
+    tc.push_u32_le(total_size)
+    tc.push_byte(1u8) // type_id = 1
+    tc.push_byte(TYPE_FLAG_OFFSET16)
+    tc.push_u16_le(0u16)
+    tc.push_u32_le(2u32) // entry_count = 2
+    tc.push_u32_le(entries_start)
+    // 64B default config (size = 64, rest 0)
+    tc.push_u32_le(64u32)
+    let zi: u64 = 0u64
+    while zi < 60u64 {
+        tc.push_byte(0u8)
+        zi += 1u64
+    }
+    // Offset table: entry 0 = NO_ENTRY16 (0xFFFF), entry 1 = 0 (0 * 4 = 0)
+    tc.push_u16_le(NO_ENTRY16)
+    tc.push_u16_le(0u16)
+    tc.push_bytes(entries_buf.view_of())
+
+    let view: TypeChunkView = TypeChunkView.parse(tc.view_of())?
+    assert view.is_offset16()
+    assert !view.is_sparse()
+    assert view.entry_at(0u16)?.is_none()
+    let .Some(.Simple(e1)) = view.entry_at(1u16)? else { assert false; return }
+    assert e1.entry_id == 1u16
+    assert e1.key_idx == 0u32
+    assert e1.value.kind() == .IntDec
+    assert e1.value.as_i32() == 777i32
+}
+
+test "arsc_reference_cycle_protection" {
+    let w: ArscWriter = ArscWriter.new()
+    w.add_package(ArscPackageSpec {
+        id: 0x7fu32,
+        name: "com.example.cycle",
+        types: [
+            ArscTypeSpec {
+                type_id: 1u8,
+                name: "string",
+                spec_flags: [0u32, 0u32],
+                configs: [
+                    TypeConfigSpec {
+                        config: ResTableConfig.default_config(),
+                        sparse: false,
+                        entries: [
+                            .Simple { key: "a", flags: 0u16, value: .Reference(0x7f01_0001u32) },
+                            .Simple { key: "b", flags: 0u16, value: .Reference(0x7f01_0000u32) },
+                        ],
+                    },
+                ],
+            },
+        ],
+    })
+    let raw: Vec<u8> = w.finish()?
+    let arsc: ArscView = ArscView.open(raw.view_of())?
+    // Must terminate cleanly and return .None instead of looping infinitely.
+    assert arsc.resource_value_str(0x7f01_0000u32)?.is_none()
+}
+
+test "res_table_config_packed_3char_locale" {
+    // Packed ISO-639-2 language "fil" (0x05ad -> bytes ad, 05? No: AOSP stores b0=0xad, b1=0x05? Let's verify):
+    // In unpack_locale_pair: first = (b1 & 0x1F) + 'a', second = ((b1 >> 5) | ((b0 & 3) << 3)) + 'a', third = ((b0 & 0x7C) >> 2) + 'a'
+    // 'f'-'a'=5, 'i'-'a'=8, 'l'-'a'=11:
+    // b1 = (5 & 0x1F) | ((8 & 0x07) << 5) = 5 | 0 = 0x05
+    // b0 = 0x80 | ((8 >> 3) & 0x03) | ((11 & 0x1F) << 2) = 0x80 | 1 | 44 = 0xAD
+    // Packed UN M.49 region "419": '4'-'0'=4, '1'-'0'=1, '9'-'0'=9:
+    // rb1 = 4 | (1 << 5) = 0x24; rb0 = 0x80 | 0 | (9 << 2) = 0xA4
+    let c: ResTableConfig = ResTableConfig.default_config()
+    c.locale = 0x24A4_05ADu32
+    assert c.language() == "fil"
+    assert c.country() == "419"
+}
+
+// ---------------------------------------------------------------------------
+// 6. Negative & Adversarial Structure Tests
+// ---------------------------------------------------------------------------
+
+test "axml_rejects_wrong_top_chunk_type_and_missing_pool" {
+    // Wrong chunk type (ARSC header passed to AxmlView.open)
+    let arsc_hdr: [u8; 12] = [0x02u8, 0x00u8, 0x0Cu8, 0x00u8, 0x0Cu8, 0x00u8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8, 0u8]
+    let r1: Result<AxmlView, AbxmlError> = try AxmlView.open(arsc_hdr)
+    assert r1.is_err()
+
+    // Valid RES_XML_TYPE (0x0003) but empty body (missing string pool)
+    let empty_xml: [u8; 8] = [0x03u8, 0x00u8, 0x08u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8]
+    let r2: Result<AxmlView, AbxmlError> = try AxmlView.open(empty_xml)
+    assert r2.is_err()
+}
+
+test "arsc_rejects_wrong_top_chunk_type_and_bad_header" {
+    let xml_hdr: [u8; 8] = [0x03u8, 0x00u8, 0x08u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8]
+    let r1: Result<ArscView, AbxmlError> = try ArscView.open(xml_hdr)
+    assert r1.is_err()
+
+    // header_size = 8 (< 12 required for ResTable_header)
+    let short_tbl: [u8; 8] = [0x02u8, 0x00u8, 0x08u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8, 0x00u8]
+    let r2: Result<ArscView, AbxmlError> = try ArscView.open(short_tbl)
+    assert r2.is_err()
+}
+
+test "axml_rejects_unmatched_end_element" {
+    let w: AxmlWriter = AxmlWriter.new()
+    w.end_element(.None, "orphan", 1u32)
+    let raw: Vec<u8> = w.finish()?
+    let r: Result<str, AbxmlError> = try axml_to_xml(raw.view_of())
+    assert r.is_err()
+}
+
+test "arsc_rejects_zero_type_id_in_writer" {
+    let w: ArscWriter = ArscWriter.new()
+    w.add_package(ArscPackageSpec {
+        id: 0x7fu32,
+        name: "com.example.bad",
+        types: [
+            ArscTypeSpec { type_id: 0u8, name: "bad", spec_flags: [], configs: [] },
+        ],
+    })
+    let r: Result<Vec<u8>, AbxmlError> = try w.finish()
+    assert r.is_err()
+}
+
+test "res_id_pack_and_unpack_helpers" {
+    let id: u32 = make_res_id(0x7fu8, 0x0au8, 0x1234u16)
+    assert id == 0x7f0a_1234u32
+    assert res_id_package(id) == 0x7fu8
+    assert res_id_type(id) == 0x0au8
+    assert res_id_entry(id) == 0x1234u16
+}

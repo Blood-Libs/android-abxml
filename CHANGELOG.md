@@ -1,0 +1,14 @@
+# Changelog
+
+All notable changes to `android_abxml` (`Blood-Libs/android-abxml`) are documented in this file.
+
+## [0.1.0] - 2026-12-31
+
+### Added
+- **Core types & `Res_value` engine (`error.blood`):** allocation-free `AbxmlError`, all AOSP `ResourceTypes.h` chunk and value type constants, little-endian bounds-checked readers, full `ResValue` / `ResValueType` decoding for all 16 value types (`TYPE_NULL`, `TYPE_REFERENCE`, `TYPE_ATTRIBUTE`, `TYPE_STRING`, `TYPE_FLOAT`, `TYPE_DIMENSION`, `TYPE_FRACTION`, `TYPE_DYNAMIC_REFERENCE`, `TYPE_DYNAMIC_ATTRIBUTE`, `TYPE_INT_DEC`, `TYPE_INT_HEX`, `TYPE_INT_BOOLEAN`, `TYPE_INT_COLOR_ARGB8/RGB8/ARGB4/RGB4`), signed 24-bit `ComplexValue` codec across all 4 radices (`23p0`..`0p23`), and zero-allocation stack formatters (`format_scalar_into`).
+- **Chunk framing (`chunks.blood`):** `ChunkType` (`0x0000`..`0x0206`), `ResChunkHeader` with strict bounds/header validation, `ChunkSpan`, and monotonic zero-allocation `ChunkIter`.
+- **String pool decoder (`string_pool.blood`):** O(1) indexed `StringPoolView` supporting UTF-8 (`UTF8_FLAG = 0x0100`, 1–2 byte char/byte lengths, direct UTF-8 fast path, CESU-8 surrogate pair decoding), UTF-16LE (2–4 byte length prefix, ASCII fast path, surrogate pairs, unpaired surrogate rejection), `SORTED_FLAG`, `ResStringPool_span` style iteration (`StringSpanIter`), and zero-allocation `decode_into` / `equals_str` / `find`.
+- **Android Binary XML (`axml.blood`):** `ResourceMapView` (`RES_XML_RESOURCE_MAP_TYPE = 0x0180`), `AxmlView`, zero-allocation streaming `AxmlEventIter` (`StartNamespace`, `EndNamespace`, `StartElement`, `EndElement`, `CData`) and `AxmlAttrIter`, plus human-readable XML reconstruction (`axml_to_xml`, `axml_to_xml_with_arsc`, `axml_render_into`).
+- **Compiled Resource Table (`arsc.blood`):** `ArscView`, 64-byte `ResTableConfig` qualifier decoder (including packed 3-char ISO-639-2 language and UN M.49 region codes), `PackageView` (UTF-16LE `name[128]`, `typeStrings`, `keyStrings`, `TypeSpecView`, `TypeChunkView`), dense 32-bit, `TYPE_FLAG_OFFSET16`, `TYPE_FLAG_SPARSE` (binary search), `ENTRY_FLAG_COMPACT`, simple & complex/bag `ResTable_map_entry` + `ResTableMapIter`, zero-allocation `resolve_resource_id` / `format_resource_name_into`, cycle-protected `resource_value_str`, and reverse `find_resource_id`.
+- **Canonical writers (`writer.blood`):** `StringPoolBuilder` (UTF-8, UTF-16LE, `SORTED_FLAG`, style spans), `AxmlWriter` (resource map alignment, UTF-8/UTF-16LE, all value types, CDATA), `ArscWriter` (dense & sparse tables, multi-config, simple & complex/bag entries), and unified `AbxmlWriter` facade with 100% round-trip fidelity.
+- **Verification suite (`abxml_tests.blood`, `property_tests.blood`):** 38 BIR VM tests including `@budget(max_heap_allocs: 0)` proofs across AXML UTF-8/UTF-16LE and ARSC, `std.Tape` property round-trips, exhaustive prefix-truncation checks, and zero-trap fuzzing.

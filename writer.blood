@@ -1,0 +1,932 @@
+/// Canonical binary writers for AOSP `ResStringPool`, Android Binary XML (`AXML`),
+/// and Compiled Resource Tables (`resources.arsc`) with full 100% round-trip fidelity.
+namespace android_abxml
+
+// ---------------------------------------------------------------------------
+// Low-level Binary Writing Helpers
+// ---------------------------------------------------------------------------
+
+/// Write a `u32` little-endian at a previously reserved byte offset inside `out`.
+priv fn patch_u32_le(mut out: std.bytes.Bytes, offset: u64, v: u32) {
+    let sl: [u8] = out.slice_mut(offset, offset + 4u64)
+    sl[0u64] = (v & 0xFFu32).to_u8()
+    sl[1u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    sl[2u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    sl[3u64] = ((v >> 24u32) & 0xFFu32).to_u8()
+}
+
+/// Pad `out` with zero bytes until its length is a multiple of 4.
+priv fn pad_align4(mut out: std.bytes.Bytes) {
+    let rem: u64 = out.len() & 3u64
+    if rem != 0u64 {
+        let need: u64 = 4u64 - rem
+        let i: u64 = 0u64
+        while i < need {
+            out.push_byte(0u8)
+            i += 1u64
+        }
+    }
+}
+
+/// Compute the number of UTF-16 code units represented by a valid UTF-8 `str`.
+pub fn utf16_code_unit_len(s: str) -> u64 {
+    let total: u64 = 0u64
+    for cp in s.chars() {
+        if cp >= 0x10000u32 {
+            total += 2u64
+        } else {
+            total += 1u64
+        }
+    }
+    total
+}
+
+/// Encode one UTF-8 `str` as an AOSP UTF-8 string pool entry (length prefixes + UTF-8 + NUL).
+priv fn push_pool_entry_utf8(mut out: std.bytes.Bytes, s: str) fails { AbxmlError } {
+    let u16_len: u64 = utf16_code_unit_len(s)
+    let byte_len: u64 = s.len()
+    if u16_len > 0x7FFFu64 || byte_len > 0x7FFFu64 {
+        fail .InvalidWriterInput
+    }
+    if u16_len >= 0x80u64 {
+        out.push_byte((0x80u64 | ((u16_len >> 8u64) & 0x7Fu64)).to_u8())
+        out.push_byte((u16_len & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(u16_len.to_u8())
+    }
+    if byte_len >= 0x80u64 {
+        out.push_byte((0x80u64 | ((byte_len >> 8u64) & 0x7Fu64)).to_u8())
+        out.push_byte((byte_len & 0xFFu64).to_u8())
+    } else {
+        out.push_byte(byte_len.to_u8())
+    }
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+/// Encode one UTF-8 `str` as an AOSP UTF-16LE string pool entry (length prefix + UTF-16LE + NUL).
+priv fn push_pool_entry_utf16(mut out: std.bytes.Bytes, s: str) fails { AbxmlError } {
+    let u16_len: u64 = utf16_code_unit_len(s)
+    if u16_len > 0x7FFF_FFFFu64 {
+        fail .InvalidWriterInput
+    }
+    if u16_len >= 0x8000u64 {
+        let hi: u16 = (0x8000u64 | ((u16_len >> 16u64) & 0x7FFFu64)).to_u16()
+        let lo: u16 = (u16_len & 0xFFFFu64).to_u16()
+        out.push_u16_le(hi)
+        out.push_u16_le(lo)
+    } else {
+        out.push_u16_le(u16_len.to_u16())
+    }
+    for cp in s.chars() {
+        if cp >= 0x10000u32 {
+            let v: u32 = cp - 0x10000u32
+            let hi: u16 = (0xD800u32 | ((v >> 10u32) & 0x3FFu32)).to_u16()
+            let lo: u16 = (0xDC00u32 | (v & 0x3FFu32)).to_u16()
+            out.push_u16_le(hi)
+            out.push_u16_le(lo)
+        } else {
+            out.push_u16_le(cp.to_u16())
+        }
+    }
+    out.push_u16_le(0u16)
+}
+
+/// Encode a `ResValue` (8 bytes) onto `out`.
+priv fn push_res_value(mut out: std.bytes.Bytes, v: ResValue) {
+    out.push_u16_le(RES_VALUE_SIZE)
+    out.push_byte(0u8)
+    out.push_byte(v.value_type)
+    out.push_u32_le(v.data)
+}
+
+// ---------------------------------------------------------------------------
+// StringPoolBuilder
+// ---------------------------------------------------------------------------
+
+/// Style span specification for `StringPoolBuilder`.
+pub struct StyleSpanSpec {
+    /// Tag string (interned into the pool automatically).
+    pub tag: str
+    /// First UTF-16 code unit index (inclusive).
+    pub first_char: u32
+    /// Last UTF-16 code unit index (inclusive).
+    pub last_char: u32
+}
+
+/// Canonical `RES_STRING_POOL_TYPE` (`0x0001`) encoder supporting UTF-8, UTF-16LE,
+/// automatic deduplication, `SORTED_FLAG`, and style spans.
+pub struct StringPoolBuilder {
+    priv strings: Vec<str>
+    priv index_map: Map<str, u32>
+    priv styles: Vec<Vec<StyleSpanSpec>>
+    priv utf8: bool
+    priv sorted: bool
+}
+
+/// Create a new UTF-8 string pool builder (`UTF8_FLAG` enabled).
+pub fn StringPoolBuilder.new_utf8() -> StringPoolBuilder {
+    StringPoolBuilder {
+        strings: [],
+        index_map: Map.new<str, u32>(),
+        styles: [],
+        utf8: true,
+        sorted: false,
+    }
+}
+
+/// Create a new UTF-16LE string pool builder (`UTF8_FLAG` cleared).
+pub fn StringPoolBuilder.new_utf16() -> StringPoolBuilder {
+    StringPoolBuilder {
+        strings: [],
+        index_map: Map.new<str, u32>(),
+        styles: [],
+        utf8: false,
+        sorted: false,
+    }
+}
+
+/// Set or clear the `STRING_POOL_SORTED_FLAG` bit.
+pub fn StringPoolBuilder.set_sorted(mut b: StringPoolBuilder, sorted: bool) {
+    b.sorted = sorted
+}
+
+/// Intern `s` (deduplicating identical strings) and return its pool index.
+pub fn StringPoolBuilder.intern(mut b: StringPoolBuilder, s: str) -> u32 {
+    if b.index_map.get_view(s) is .Some(idx_v) {
+        return idx_v
+    }
+    let idx: u32 = b.strings.len().to_u32()
+    b.strings.push(s.clone())
+    b.index_map.insert(s.clone(), idx)
+    idx
+}
+
+/// Push `s` unconditionally without deduplication (needed for styled strings or positional pools).
+pub fn StringPoolBuilder.push_raw(mut b: StringPoolBuilder, s: str) -> u32 {
+    let idx: u32 = b.strings.len().to_u32()
+    if !b.index_map.contains(s) {
+        b.index_map.insert(s.clone(), idx)
+    }
+    b.strings.push(s.clone())
+    idx
+}
+
+/// Attach a list of style spans to string index `string_idx`.
+pub fn StringPoolBuilder.set_styles(
+    mut b: StringPoolBuilder,
+    string_idx: u32,
+    move spans: Vec<StyleSpanSpec>,
+) {
+    let needed: u64 = string_idx.to_u64() + 1u64
+    if b.styles.len() < needed {
+        b.styles.reserve(needed - b.styles.len())
+        while b.styles.len() < needed {
+            b.styles.push([])
+        }
+    }
+    // Intern all span tag names up front so indices exist before encoding.
+    let i: u64 = 0u64
+    while i < spans.len() {
+        let _ = b.intern(spans[i].tag)
+        i += 1u64
+    }
+    b.styles[string_idx.to_u64()] = move spans
+}
+
+/// Current number of strings in the builder.
+pub fn StringPoolBuilder.len(b: StringPoolBuilder) -> u32 {
+    b.strings.len().to_u32()
+}
+
+/// Serialize this string pool chunk onto `out`.
+pub fn StringPoolBuilder.write_into(b: StringPoolBuilder, mut out: std.bytes.Bytes) fails { AbxmlError } {
+    let string_count: u32 = b.strings.len().to_u32()
+    let style_count: u32 = b.styles.len().to_u32()
+
+    let str_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let str_offsets: Vec<u32> = Vec.with_capacity<u32>(b.strings.len())
+    let i: u64 = 0u64
+    while i < b.strings.len() {
+        str_offsets.push(str_data.len().to_u32())
+        if b.utf8 {
+            push_pool_entry_utf8(mut str_data, b.strings[i])?
+        } else {
+            push_pool_entry_utf16(mut str_data, b.strings[i])?
+        }
+        i += 1u64
+    }
+    pad_align4(mut str_data)
+
+    let style_data: std.bytes.Bytes = std.bytes.Bytes.new()
+    let style_offsets: Vec<u32> = Vec.with_capacity<u32>(b.styles.len())
+    if style_count > 0u32 {
+        let si: u64 = 0u64
+        while si < b.styles.len() {
+            style_offsets.push(style_data.len().to_u32())
+            let span_list: view Vec<StyleSpanSpec> = b.styles.get_view(si) ?? fail .InvalidWriterInput
+            let k: u64 = 0u64
+            while k < span_list.len() {
+                let tag_idx: u32 = b.index_map.get_view(span_list[k].tag) ?? fail .InvalidWriterInput
+                style_data.push_u32_le(tag_idx)
+                style_data.push_u32_le(span_list[k].first_char)
+                style_data.push_u32_le(span_list[k].last_char)
+                k += 1u64
+            }
+            style_data.push_u32_le(SPAN_END)
+            si += 1u64
+        }
+        // AOSP terminates the styles block with two extra 0xFFFFFFFF sentinels.
+        style_data.push_u32_le(SPAN_END)
+        style_data.push_u32_le(SPAN_END)
+    }
+
+    let flags: u32 = (if b.utf8 { STRING_POOL_UTF8_FLAG } else { 0u32 })
+        | (if b.sorted { STRING_POOL_SORTED_FLAG } else { 0u32 })
+
+    let strings_start: u32 = STRING_POOL_HEADER_SIZE.to_u32()
+        + string_count * 4u32
+        + style_count * 4u32
+    let styles_start: u32 = if style_count > 0u32 {
+        strings_start + str_data.len().to_u32()
+    } else {
+        0u32
+    }
+    let total_size: u32 = strings_start + str_data.len().to_u32() + style_data.len().to_u32()
+
+    out.push_u16_le(RES_STRING_POOL_TYPE)
+    out.push_u16_le(STRING_POOL_HEADER_SIZE)
+    out.push_u32_le(total_size)
+    out.push_u32_le(string_count)
+    out.push_u32_le(style_count)
+    out.push_u32_le(flags)
+    out.push_u32_le(strings_start)
+    out.push_u32_le(styles_start)
+
+    let oi: u64 = 0u64
+    while oi < str_offsets.len() {
+        out.push_u32_le(str_offsets[oi])
+        oi += 1u64
+    }
+    let soi: u64 = 0u64
+    while soi < style_offsets.len() {
+        out.push_u32_le(style_offsets[soi])
+        soi += 1u64
+    }
+    out.push_bytes(str_data.view_of())
+    out.push_bytes(style_data.view_of())
+}
+
+/// Build a standalone `RES_STRING_POOL_TYPE` chunk byte vector.
+pub fn StringPoolBuilder.finish(b: StringPoolBuilder) -> Vec<u8> fails { AbxmlError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.write_into(mut out)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// AxmlWriter (Android Binary XML Writer)
+// ---------------------------------------------------------------------------
+
+/// Typed value specification for `AxmlWriter` attributes and `ArscWriter` entries.
+pub enum ValueSpec {
+    NullUndefined,
+    NullEmpty,
+    Reference(u32),
+    Attribute(u32),
+    String(str),
+    Float(f32),
+    Dimension(u32),
+    Fraction(u32),
+    DynamicReference(u32),
+    DynamicAttribute(u32),
+    IntDec(i32),
+    IntHex(u32),
+    Boolean(bool),
+    ColorArgb8(u32),
+    ColorRgb8(u32),
+    ColorArgb4(u32),
+    ColorRgb4(u32),
+}
+
+/// Resolve a `ValueSpec` against a `StringPoolBuilder` into a wire `ResValue`
+/// and optional raw string-pool index (`NO_INDEX` for non-string values).
+priv fn encode_value_spec(mut pool: StringPoolBuilder, vs: ValueSpec) -> (ResValue, u32) {
+    match vs {
+        .NullUndefined => (ResValue.null_undefined(), NO_INDEX),
+        .NullEmpty => (ResValue.null_empty(), NO_INDEX),
+        .Reference(id) => (ResValue.reference(id), NO_INDEX),
+        .Attribute(id) => (ResValue.attribute(id), NO_INDEX),
+        .String(s) => {
+            let idx: u32 = pool.intern(s)
+            (ResValue.string_ref(idx), idx)
+        },
+        .Float(f) => (ResValue.float_val(f), NO_INDEX),
+        .Dimension(raw) => (ResValue.dimension(raw), NO_INDEX),
+        .Fraction(raw) => (ResValue.fraction(raw), NO_INDEX),
+        .DynamicReference(id) => (ResValue.new(TYPE_DYNAMIC_REFERENCE, id), NO_INDEX),
+        .DynamicAttribute(id) => (ResValue.new(TYPE_DYNAMIC_ATTRIBUTE, id), NO_INDEX),
+        .IntDec(v) => (ResValue.int_dec(v), NO_INDEX),
+        .IntHex(v) => (ResValue.int_hex(v), NO_INDEX),
+        .Boolean(v) => (ResValue.boolean(v), NO_INDEX),
+        .ColorArgb8(c) => (ResValue.color_argb8(c), NO_INDEX),
+        .ColorRgb8(c) => (ResValue.color_rgb8(c), NO_INDEX),
+        .ColorArgb4(c) => (ResValue.color_argb4(c), NO_INDEX),
+        .ColorRgb4(c) => (ResValue.color_rgb4(c), NO_INDEX),
+    }
+}
+
+/// Attribute specification passed to `AxmlWriter.start_element`.
+pub struct AxmlAttrSpec {
+    pub ns_uri: Option<str>
+    pub name: str
+    pub value: ValueSpec
+}
+
+priv struct ResMapPair {
+    priv name: str
+    priv res_id: u32
+}
+
+priv enum AxmlNodeOp {
+    StartNs { line: u32, prefix: str, uri: str },
+    EndNs { line: u32, prefix: str, uri: str },
+    StartEl { line: u32, ns_uri: Option<str>, name: str, attrs: Vec<AxmlAttrSpec> },
+    EndEl { line: u32, ns_uri: Option<str>, name: str },
+    CData { line: u32, text: str },
+}
+
+/// Canonical Android Binary XML (`AXML`) writer supporting UTF-8 and UTF-16LE string pools,
+/// `RES_XML_RESOURCE_MAP_TYPE`, namespaces, elements, all `Res_value` types, and CDATA.
+pub struct AxmlWriter {
+    priv utf8: bool
+    priv res_map: Vec<ResMapPair>
+    priv ops: Vec<AxmlNodeOp>
+}
+
+/// Create a new `AxmlWriter` (UTF-8 string pool by default).
+pub fn AxmlWriter.new() -> AxmlWriter {
+    AxmlWriter { utf8: true, res_map: [], ops: [] }
+}
+
+/// Create a new `AxmlWriter` using a UTF-16LE string pool.
+pub fn AxmlWriter.new_utf16() -> AxmlWriter {
+    AxmlWriter { utf8: false, res_map: [], ops: [] }
+}
+
+/// Choose UTF-8 (`true`) or UTF-16LE (`false`) encoding for the document string pool.
+pub fn AxmlWriter.set_utf8(mut w: AxmlWriter, utf8: bool) {
+    w.utf8 = utf8
+}
+
+priv fn clone_opt_str(o: Option<str>) -> Option<str> {
+    match o {
+        .Some(s) => .Some(s.clone()),
+        .None => .None,
+    }
+}
+
+/// Register an attribute/element name's Android resource ID (e.g. `"name"` -> `0x01010003`)
+/// for the `RES_XML_RESOURCE_MAP_TYPE` chunk. Registered names are placed first in the string pool
+/// so their indices align 1:1 with the resource map array.
+pub fn AxmlWriter.register_resource_id(mut w: AxmlWriter, name: str, res_id: u32) {
+    w.res_map.push(ResMapPair { name: name.clone(), res_id })
+}
+
+/// Emit a `RES_XML_START_NAMESPACE_TYPE` (`0x0100`) node.
+pub fn AxmlWriter.start_namespace(mut w: AxmlWriter, prefix: str, uri: str, line: u32) {
+    w.ops.push(.StartNs { line, prefix: prefix.clone(), uri: uri.clone() })
+}
+
+/// Emit a `RES_XML_END_NAMESPACE_TYPE` (`0x0101`) node.
+pub fn AxmlWriter.end_namespace(mut w: AxmlWriter, prefix: str, uri: str, line: u32) {
+    w.ops.push(.EndNs { line, prefix: prefix.clone(), uri: uri.clone() })
+}
+
+/// Emit a `RES_XML_START_ELEMENT_TYPE` (`0x0102`) node with typed attributes.
+pub fn AxmlWriter.start_element(
+    mut w: AxmlWriter,
+    ns_uri: Option<str>,
+    name: str,
+    move attrs: Vec<AxmlAttrSpec>,
+    line: u32,
+) {
+    w.ops.push(.StartEl { line, ns_uri: clone_opt_str(ns_uri), name: name.clone(), attrs })
+}
+
+/// Emit a `RES_XML_END_ELEMENT_TYPE` (`0x0103`) node.
+pub fn AxmlWriter.end_element(mut w: AxmlWriter, ns_uri: Option<str>, name: str, line: u32) {
+    w.ops.push(.EndEl { line, ns_uri: clone_opt_str(ns_uri), name: name.clone() })
+}
+
+/// Emit a `RES_XML_CDATA_TYPE` (`0x0104`) character data node.
+pub fn AxmlWriter.cdata(mut w: AxmlWriter, text: str, line: u32) {
+    w.ops.push(.CData { line, text: text.clone() })
+}
+
+/// Serialize the complete canonical AXML binary document (`RES_XML_TYPE = 0x0003`).
+pub fn AxmlWriter.finish(move w: AxmlWriter) -> Vec<u8> fails { AbxmlError } {
+    let pool: StringPoolBuilder = if w.utf8 {
+        StringPoolBuilder.new_utf8()
+    } else {
+        StringPoolBuilder.new_utf16()
+    }
+
+    // 1) Pre-intern resource-mapped names at indices 0..k so RES_XML_RESOURCE_MAP_TYPE matches 1:1.
+    let map_ids: Vec<u32> = Vec.with_capacity<u32>(w.res_map.len())
+    let mi: u64 = 0u64
+    while mi < w.res_map.len() {
+        let idx: u32 = pool.intern(w.res_map[mi].name.clone())
+        let needed: u64 = idx.to_u64() + 1u64
+        if map_ids.len() < needed {
+            map_ids.reserve(needed - map_ids.len())
+            while map_ids.len() < needed {
+                map_ids.push(0u32)
+            }
+        }
+        map_ids[idx.to_u64()] = w.res_map[mi].res_id
+        mi += 1u64
+    }
+
+    // 2) Encode all XML node chunks while interning remaining strings into `pool`.
+    let nodes: std.bytes.Bytes = std.bytes.Bytes.new()
+    for op in move w.ops {
+        match op {
+            .StartNs { line, prefix, uri } => {
+                let pfx_idx: u32 = pool.intern(prefix)
+                let uri_idx: u32 = pool.intern(uri)
+                nodes.push_u16_le(RES_XML_START_NAMESPACE_TYPE)
+                nodes.push_u16_le(XML_NODE_HEADER_SIZE)
+                nodes.push_u32_le(24u32)
+                nodes.push_u32_le(line)
+                nodes.push_u32_le(NO_INDEX)
+                nodes.push_u32_le(pfx_idx)
+                nodes.push_u32_le(uri_idx)
+            },
+            .EndNs { line, prefix, uri } => {
+                let pfx_idx: u32 = pool.intern(prefix)
+                let uri_idx: u32 = pool.intern(uri)
+                nodes.push_u16_le(RES_XML_END_NAMESPACE_TYPE)
+                nodes.push_u16_le(XML_NODE_HEADER_SIZE)
+                nodes.push_u32_le(24u32)
+                nodes.push_u32_le(line)
+                nodes.push_u32_le(NO_INDEX)
+                nodes.push_u32_le(pfx_idx)
+                nodes.push_u32_le(uri_idx)
+            },
+            .StartEl { line, ns_uri, name, attrs } => {
+                let ns_idx: u32 = match ns_uri {
+                    .Some(u) => pool.intern(u),
+                    .None => NO_INDEX,
+                }
+                let name_idx: u32 = pool.intern(name)
+                let attr_count: u64 = attrs.len()
+                if attr_count > 65535u64 {
+                    fail .InvalidWriterInput
+                }
+                let chunk_sz: u32 = 36u32 + (attr_count * 20u64).to_u32()
+                nodes.push_u16_le(RES_XML_START_ELEMENT_TYPE)
+                nodes.push_u16_le(XML_NODE_HEADER_SIZE)
+                nodes.push_u32_le(chunk_sz)
+                nodes.push_u32_le(line)
+                nodes.push_u32_le(NO_INDEX)
+                nodes.push_u32_le(ns_idx)
+                nodes.push_u32_le(name_idx)
+                nodes.push_u16_le(XML_ATTR_SIZE)
+                nodes.push_u16_le(XML_ATTR_SIZE)
+                nodes.push_u16_le(attr_count.to_u16())
+                nodes.push_u16_le(0u16)
+                nodes.push_u16_le(0u16)
+                nodes.push_u16_le(0u16)
+
+                for attr in move attrs {
+                    let ans: u32 = match attr.ns_uri {
+                        .Some(u) => pool.intern(u),
+                        .None => NO_INDEX,
+                    }
+                    let aname: u32 = pool.intern(attr.name)
+                    let (rv, raw_idx): (ResValue, u32) = encode_value_spec(mut pool, attr.value)
+                    nodes.push_u32_le(ans)
+                    nodes.push_u32_le(aname)
+                    nodes.push_u32_le(raw_idx)
+                    push_res_value(mut nodes, rv)
+                }
+            },
+            .EndEl { line, ns_uri, name } => {
+                let ns_idx: u32 = match ns_uri {
+                    .Some(u) => pool.intern(u),
+                    .None => NO_INDEX,
+                }
+                let name_idx: u32 = pool.intern(name)
+                nodes.push_u16_le(RES_XML_END_ELEMENT_TYPE)
+                nodes.push_u16_le(XML_NODE_HEADER_SIZE)
+                nodes.push_u32_le(24u32)
+                nodes.push_u32_le(line)
+                nodes.push_u32_le(NO_INDEX)
+                nodes.push_u32_le(ns_idx)
+                nodes.push_u32_le(name_idx)
+            },
+            .CData { line, text } => {
+                let text_idx: u32 = pool.intern(text)
+                nodes.push_u16_le(RES_XML_CDATA_TYPE)
+                nodes.push_u16_le(XML_NODE_HEADER_SIZE)
+                nodes.push_u32_le(28u32)
+                nodes.push_u32_le(line)
+                nodes.push_u32_le(NO_INDEX)
+                nodes.push_u32_le(text_idx)
+                push_res_value(mut nodes, ResValue.null_undefined())
+            },
+        }
+    }
+
+    // 3) Assemble top-level RES_XML_TYPE chunk.
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u16_le(RES_XML_TYPE)
+    out.push_u16_le(CHUNK_HEADER_SIZE)
+    out.push_u32_le(0u32) // patched at end
+
+    pool.write_into(mut out)?
+
+    if !map_ids.is_empty() {
+        let rm_size: u32 = 8u32 + (map_ids.len() * 4u64).to_u32()
+        out.push_u16_le(RES_XML_RESOURCE_MAP_TYPE)
+        out.push_u16_le(CHUNK_HEADER_SIZE)
+        out.push_u32_le(rm_size)
+        let ri: u64 = 0u64
+        while ri < map_ids.len() {
+            out.push_u32_le(map_ids[ri])
+            ri += 1u64
+        }
+    }
+
+    out.push_bytes(nodes.view_of())
+    let total: u32 = out.len().to_u32()
+    patch_u32_le(mut out, 4u64, total)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// ArscWriter (Android Compiled Resource Table `resources.arsc` Writer)
+// ---------------------------------------------------------------------------
+
+/// One key/value item inside a complex/bag ARSC entry.
+pub struct ArscMapItemSpec {
+    pub name_res_id: u32
+    pub value: ValueSpec
+}
+
+/// Entry definition inside a `TypeConfigSpec` (either absent, simple, or complex/bag).
+pub enum ArscEntrySpec {
+    NoEntry,
+    Simple { key: str, flags: u16, value: ValueSpec },
+    Complex { key: str, flags: u16, parent: u32, items: Vec<ArscMapItemSpec> },
+}
+
+/// One `ResTable_type` (`0x0201`) chunk specification for a `(type, config)` pair.
+pub struct TypeConfigSpec {
+    pub config: ResTableConfig
+    pub sparse: bool
+    pub entries: Vec<ArscEntrySpec>
+}
+
+/// One resource type inside an ARSC package (e.g. `type_id = 1`, `name = "string"`).
+pub struct ArscTypeSpec {
+    /// 1-based type ID (`1..=255`).
+    pub type_id: u8
+    /// Type name (e.g. `"string"`, `"color"`, `"dimen"`, `"style"`, `"id"`).
+    pub name: str
+    /// Optional per-entry `ResTable_typeSpec` config flags (padded with 0 if shorter than entry count).
+    pub spec_flags: Vec<u32>
+    /// One or more configuration chunks (`ResTable_type`) for this type.
+    pub configs: Vec<TypeConfigSpec>
+}
+
+/// Package definition for `ArscWriter`.
+pub struct ArscPackageSpec {
+    /// Package ID (typically `0x7f` for application packages).
+    pub id: u32
+    /// Package name (e.g. `"com.example.demoapp"`, max 127 UTF-16 code units).
+    pub name: str
+    /// Resource types in this package.
+    pub types: Vec<ArscTypeSpec>
+}
+
+/// Canonical `resources.arsc` (`RES_TABLE_TYPE = 0x0002`) writer.
+pub struct ArscWriter {
+    priv utf8: bool
+    priv packages: Vec<ArscPackageSpec>
+}
+
+/// Create a new `ArscWriter` (UTF-8 global & key/type string pools by default).
+pub fn ArscWriter.new() -> ArscWriter {
+    ArscWriter { utf8: true, packages: [] }
+}
+
+/// Create a new `ArscWriter` using UTF-16LE string pools.
+pub fn ArscWriter.new_utf16() -> ArscWriter {
+    ArscWriter { utf8: false, packages: [] }
+}
+
+/// Select UTF-8 (`true`) or UTF-16LE (`false`) string pool encoding.
+pub fn ArscWriter.set_utf8(mut w: ArscWriter, utf8: bool) {
+    w.utf8 = utf8
+}
+
+/// Add a `ResTable_package` specification.
+pub fn ArscWriter.add_package(mut w: ArscWriter, move pkg: ArscPackageSpec) {
+    w.packages.push(move pkg)
+}
+
+/// Write a 64-byte canonical `ResTable_config` onto `out`.
+priv fn write_res_table_config(mut out: std.bytes.Bytes, c: ResTableConfig) {
+    out.push_u32_le(64u32)
+    out.push_u32_le(c.imsi)
+    out.push_u32_le(c.locale)
+    out.push_u32_le(c.screen_type)
+    out.push_u32_le(c.input)
+    out.push_u32_le(c.screen_size)
+    out.push_u32_le(c.version)
+    out.push_u32_le(c.screen_config)
+    out.push_u32_le(c.screen_size_dp)
+    let i: u64 = 0u64
+    while i < 4u64 {
+        out.push_byte(c.locale_script[i])
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < 8u64 {
+        out.push_byte(c.locale_variant[j])
+        j += 1u64
+    }
+    out.push_u32_le(c.screen_config_2)
+    out.push_byte(if c.locale_script_was_computed { 1u8 } else { 0u8 })
+    let k: u64 = 0u64
+    while k < 8u64 {
+        out.push_byte(c.locale_numbering_system[k])
+        k += 1u64
+    }
+    // 3 bytes end padding -> 64 bytes total.
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+    out.push_byte(0u8)
+}
+
+/// Write a 256-byte NUL-padded UTF-16LE package name onto `out`.
+priv fn write_package_name_utf16(mut out: std.bytes.Bytes, name: str) fails { AbxmlError } {
+    let written_units: u64 = 0u64
+    for cp in name.chars() {
+        if cp >= 0x10000u32 {
+            if written_units + 2u64 >= 128u64 { fail .InvalidWriterInput }
+            let v: u32 = cp - 0x10000u32
+            out.push_u16_le((0xD800u32 | ((v >> 10u32) & 0x3FFu32)).to_u16())
+            out.push_u16_le((0xDC00u32 | (v & 0x3FFu32)).to_u16())
+            written_units += 2u64
+        } else {
+            if written_units + 1u64 >= 128u64 { fail .InvalidWriterInput }
+            out.push_u16_le(cp.to_u16())
+            written_units += 1u64
+        }
+    }
+    while written_units < 128u64 {
+        out.push_u16_le(0u16)
+        written_units += 1u64
+    }
+}
+
+/// Serialize one package into `pkg_out`, interning global string values into `global_pool`.
+priv fn write_arsc_package(
+    move pkg: ArscPackageSpec,
+    utf8: bool,
+    mut global_pool: StringPoolBuilder,
+    mut pkg_out: std.bytes.Bytes,
+) fails { AbxmlError } {
+    let type_pool: StringPoolBuilder = if utf8 { StringPoolBuilder.new_utf8() } else { StringPoolBuilder.new_utf16() }
+    let key_pool: StringPoolBuilder = if utf8 { StringPoolBuilder.new_utf8() } else { StringPoolBuilder.new_utf16() }
+
+    // Determine max type_id so typeStrings[type_id - 1] aligns with every type's 1-based ID.
+    let max_tid: u8 = 0u8
+    let ti: u64 = 0u64
+    while ti < pkg.types.len() {
+        if pkg.types[ti].type_id == 0u8 {
+            fail .InvalidWriterInput
+        }
+        if pkg.types[ti].type_id > max_tid {
+            max_tid = pkg.types[ti].type_id
+        }
+        ti += 1u64
+    }
+    let slot_names: Vec<str> = Vec.filled<str>(max_tid.to_u64(), "")
+    let tj: u64 = 0u64
+    while tj < pkg.types.len() {
+        let slot: u64 = (pkg.types[tj].type_id - 1u8).to_u64()
+        slot_names[slot] = pkg.types[tj].name.clone()
+        tj += 1u64
+    }
+    let sn: u64 = 0u64
+    while sn < slot_names.len() {
+        let _ = type_pool.push_raw(slot_names[sn].clone())
+        sn += 1u64
+    }
+
+    // Encode all TypeSpec & Type chunks first so key_pool and global_pool are fully populated.
+    let type_chunks: std.bytes.Bytes = std.bytes.Bytes.new()
+    for tspec in move pkg.types {
+        // Compute entry_count as max across spec_flags and all config entry arrays.
+        let max_entries: u64 = tspec.spec_flags.len()
+        let ci: u64 = 0u64
+        while ci < tspec.configs.len() {
+            if tspec.configs[ci].entries.len() > max_entries {
+                max_entries = tspec.configs[ci].entries.len()
+            }
+            ci += 1u64
+        }
+        // Emit RES_TABLE_TYPE_SPEC_TYPE (0x0202).
+        let ts_size: u32 = 16u32 + (max_entries * 4u64).to_u32()
+        type_chunks.push_u16_le(RES_TABLE_TYPE_SPEC_TYPE)
+        type_chunks.push_u16_le(16u16)
+        type_chunks.push_u32_le(ts_size)
+        type_chunks.push_byte(tspec.type_id)
+        type_chunks.push_byte(0u8)
+        type_chunks.push_u16_le(tspec.configs.len().to_u16())
+        type_chunks.push_u32_le(max_entries.to_u32())
+        let fi: u64 = 0u64
+        while fi < max_entries {
+            let flg: u32 = if fi < tspec.spec_flags.len() { tspec.spec_flags[fi] } else { 0u32 }
+            type_chunks.push_u32_le(flg)
+            fi += 1u64
+        }
+
+        // Emit each RES_TABLE_TYPE_TYPE (0x0201).
+        for cfg_spec in move tspec.configs {
+            let entries_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let dense_offsets: Vec<u32> = Vec.with_capacity<u32>(cfg_spec.entries.len())
+            let sparse_ids: Vec<u16> = []
+            let sparse_offs: Vec<u16> = []
+
+            let eid: u64 = 0u64
+            for entry in move cfg_spec.entries {
+                match entry {
+                    .NoEntry => {
+                        dense_offsets.push(NO_ENTRY)
+                    },
+                    .Simple { key, flags, value } => {
+                        let off_u32: u32 = entries_buf.len().to_u32()
+                        dense_offsets.push(off_u32)
+                        if cfg_spec.sparse {
+                            if (off_u32 & 3u32) != 0u32 || (off_u32 >> 2u32) >= 0xFFFFu32 {
+                                fail .InvalidWriterInput
+                            }
+                            sparse_ids.push(eid.to_u16())
+                            sparse_offs.push((off_u32 >> 2u32).to_u16())
+                        }
+                        let key_idx: u32 = key_pool.intern(key)
+                        let (rv, _): (ResValue, u32) = encode_value_spec(mut global_pool, value)
+                        let clean_flags: u16 = flags & (0xFFFFu16 ^ ENTRY_FLAG_COMPLEX ^ ENTRY_FLAG_COMPACT)
+                        entries_buf.push_u16_le(8u16)
+                        entries_buf.push_u16_le(clean_flags)
+                        entries_buf.push_u32_le(key_idx)
+                        push_res_value(mut entries_buf, rv)
+                    },
+                    .Complex { key, flags, parent, items } => {
+                        let off_u32: u32 = entries_buf.len().to_u32()
+                        dense_offsets.push(off_u32)
+                        if cfg_spec.sparse {
+                            if (off_u32 & 3u32) != 0u32 || (off_u32 >> 2u32) >= 0xFFFFu32 {
+                                fail .InvalidWriterInput
+                            }
+                            sparse_ids.push(eid.to_u16())
+                            sparse_offs.push((off_u32 >> 2u32).to_u16())
+                        }
+                        let key_idx: u32 = key_pool.intern(key)
+                        let count: u32 = items.len().to_u32()
+                        entries_buf.push_u16_le(16u16)
+                        entries_buf.push_u16_le(flags | ENTRY_FLAG_COMPLEX)
+                        entries_buf.push_u32_le(key_idx)
+                        entries_buf.push_u32_le(parent)
+                        entries_buf.push_u32_le(count)
+                        for item in move items {
+                            let (rv, _): (ResValue, u32) = encode_value_spec(mut global_pool, item.value)
+                            entries_buf.push_u32_le(item.name_res_id)
+                            push_res_value(mut entries_buf, rv)
+                        }
+                    },
+                }
+                eid += 1u64
+            }
+            pad_align4(mut entries_buf)
+
+            let header_size: u16 = 84u16 // 20B fixed + 64B ResTable_config
+            let t_flags: u8 = if cfg_spec.sparse { TYPE_FLAG_SPARSE } else { 0u8 }
+            let stored_count: u32 = if cfg_spec.sparse {
+                sparse_ids.len().to_u32()
+            } else {
+                dense_offsets.len().to_u32()
+            }
+            let entries_start: u32 = header_size.to_u32() + stored_count * 4u32
+            let t_size: u32 = entries_start + entries_buf.len().to_u32()
+
+            type_chunks.push_u16_le(RES_TABLE_TYPE_TYPE)
+            type_chunks.push_u16_le(header_size)
+            type_chunks.push_u32_le(t_size)
+            type_chunks.push_byte(tspec.type_id)
+            type_chunks.push_byte(t_flags)
+            type_chunks.push_u16_le(0u16)
+            type_chunks.push_u32_le(stored_count)
+            type_chunks.push_u32_le(entries_start)
+            write_res_table_config(mut type_chunks, cfg_spec.config)
+
+            if cfg_spec.sparse {
+                let si: u64 = 0u64
+                while si < sparse_ids.len() {
+                    type_chunks.push_u16_le(sparse_ids[si])
+                    type_chunks.push_u16_le(sparse_offs[si])
+                    si += 1u64
+                }
+            } else {
+                let di: u64 = 0u64
+                while di < dense_offsets.len() {
+                    type_chunks.push_u32_le(dense_offsets[di])
+                    di += 1u64
+                }
+            }
+            type_chunks.push_bytes(entries_buf.view_of())
+        }
+    }
+
+    let type_pool_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    type_pool.write_into(mut type_pool_bytes)?
+    let key_pool_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    key_pool.write_into(mut key_pool_bytes)?
+
+    let type_strings_off: u32 = PACKAGE_HEADER_SIZE.to_u32()
+    let key_strings_off: u32 = type_strings_off + type_pool_bytes.len().to_u32()
+    let pkg_size: u32 = key_strings_off + key_pool_bytes.len().to_u32() + type_chunks.len().to_u32()
+
+    pkg_out.push_u16_le(RES_TABLE_PACKAGE_TYPE)
+    pkg_out.push_u16_le(PACKAGE_HEADER_SIZE)
+    pkg_out.push_u32_le(pkg_size)
+    pkg_out.push_u32_le(pkg.id)
+    write_package_name_utf16(mut pkg_out, pkg.name)?
+    pkg_out.push_u32_le(type_strings_off)
+    pkg_out.push_u32_le(type_pool.len())
+    pkg_out.push_u32_le(key_strings_off)
+    pkg_out.push_u32_le(key_pool.len())
+    pkg_out.push_u32_le(0u32) // typeIdOffset
+    pkg_out.push_bytes(type_pool_bytes.view_of())
+    pkg_out.push_bytes(key_pool_bytes.view_of())
+    pkg_out.push_bytes(type_chunks.view_of())
+}
+
+/// Serialize the complete canonical `resources.arsc` binary (`RES_TABLE_TYPE = 0x0002`).
+pub fn ArscWriter.finish(move w: ArscWriter) -> Vec<u8> fails { AbxmlError } {
+    let global_pool: StringPoolBuilder = if w.utf8 {
+        StringPoolBuilder.new_utf8()
+    } else {
+        StringPoolBuilder.new_utf16()
+    }
+    let pkg_count: u32 = w.packages.len().to_u32()
+    let pkgs_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for pkg in move w.packages {
+        write_arsc_package(move pkg, w.utf8, mut global_pool, mut pkgs_buf)?
+    }
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u16_le(RES_TABLE_TYPE)
+    out.push_u16_le(12u16)
+    out.push_u32_le(0u32) // patched below
+    out.push_u32_le(pkg_count)
+    global_pool.write_into(mut out)?
+    out.push_bytes(pkgs_buf.view_of())
+
+    let total: u32 = out.len().to_u32()
+    patch_u32_le(mut out, 4u64, total)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// AbxmlWriter Facade (Unified Canonical Entry Point for AXML & ARSC)
+// ---------------------------------------------------------------------------
+
+/// Unified canonical factory for Android binary resource writers (`AXML` and `resources.arsc`).
+@derive(Copy, Eq, Show)
+pub struct AbxmlWriter {}
+
+/// Create a canonical UTF-8 `AxmlWriter`.
+pub fn AbxmlWriter.axml() -> AxmlWriter {
+    AxmlWriter.new()
+}
+
+/// Create a canonical UTF-16LE `AxmlWriter`.
+pub fn AbxmlWriter.axml_utf16() -> AxmlWriter {
+    AxmlWriter.new_utf16()
+}
+
+/// Create a canonical UTF-8 `ArscWriter`.
+pub fn AbxmlWriter.arsc() -> ArscWriter {
+    ArscWriter.new()
+}
+
+/// Create a canonical UTF-16LE `ArscWriter`.
+pub fn AbxmlWriter.arsc_utf16() -> ArscWriter {
+    ArscWriter.new_utf16()
+}

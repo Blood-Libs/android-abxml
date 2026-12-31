@@ -1,0 +1,428 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property tests,
+/// and zero-trap fuzz / prefix-truncation / mutation resilience tests for `android_abxml`.
+namespace android_abxml
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs (AXML UTF-8, AXML UTF-16LE, ARSC)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_axml_walk(data: [u8], arsc_opt: Option<ArscView>) -> (u64, u64, u64) fails { AbxmlError } {
+    let axml: AxmlView = AxmlView.open(data)?
+    let pool: StringPoolView = axml.strings()
+    let rmap: ResourceMapView = axml.resource_map()
+    let acc: u64 = pool.len().to_u64() * 31u64 + rmap.len().to_u64()
+    let mi: u32 = 0u32
+    while mi < rmap.len() {
+        if rmap.get(mi) is .Some(rid) {
+            acc = acc * 31u64 + rid.to_u64()
+        }
+        mi += 1u32
+    }
+
+    let str_buf: [u8; 512] = [0u8; 512]
+    let val_buf: [u8; 256] = [0u8; 256]
+    let el_count: u64 = 0u64
+    let attr_count: u64 = 0u64
+    let ev_it: AxmlEventIter = axml.events()
+    loop {
+        let .Some(ev) = ev_it.next()? else { break }
+        match ev {
+            .StartNamespace(ns) => {
+                if ns.prefix_idx != NO_INDEX {
+                    let n: u64 = pool.string_at(ns.prefix_idx)?.decode_into(mut str_buf[0u64..512u64])?
+                    acc = acc * 31u64 + n
+                }
+                if ns.uri_idx != NO_INDEX {
+                    let n: u64 = pool.string_at(ns.uri_idx)?.decode_into(mut str_buf[0u64..512u64])?
+                    acc = acc * 31u64 + n
+                }
+            },
+            .EndNamespace(ns) => {
+                acc = acc * 31u64 + ns.line_number.to_u64()
+            },
+            .StartElement(el) => {
+                el_count += 1u64
+                let n: u64 = pool.string_at(el.name_idx)?.decode_into(mut str_buf[0u64..512u64])?
+                acc = acc * 31u64 + n
+                let ait: AxmlAttrIter = el.attributes()
+                loop {
+                    let .Some(attr) = ait.next() else { break }
+                    attr_count += 1u64
+                    let an: u64 = pool.string_at(attr.name_idx)?.decode_into(mut str_buf[0u64..512u64])?
+                    acc = acc * 31u64 + an
+                    match attr.value.kind() {
+                        .String => {
+                            let vn: u64 = pool.string_at(attr.value.data)?.decode_into(mut str_buf[0u64..512u64])?
+                            acc = acc * 31u64 + vn
+                        },
+                        .Reference | .DynamicReference => {
+                            if arsc_opt is .Some(table) {
+                                if table.format_resource_name_into(attr.value.data, mut val_buf[0u64..256u64])? is .Some(rn) {
+                                    acc = acc * 31u64 + rn
+                                } else {
+                                    let vn: u64 = attr.value.format_scalar_into(mut val_buf[0u64..256u64])?
+                                    acc = acc * 31u64 + vn
+                                }
+                            } else {
+                                let vn: u64 = attr.value.format_scalar_into(mut val_buf[0u64..256u64])?
+                                acc = acc * 31u64 + vn
+                            }
+                        },
+                        _ => {
+                            let vn: u64 = attr.value.format_scalar_into(mut val_buf[0u64..256u64])?
+                            acc = acc * 31u64 + vn
+                        },
+                    }
+                }
+            },
+            .EndElement(ee) => {
+                let n: u64 = pool.string_at(ee.name_idx)?.decode_into(mut str_buf[0u64..512u64])?
+                acc = acc * 31u64 + n
+            },
+            .CData(cd) => {
+                if cd.data_idx != NO_INDEX {
+                    let n: u64 = pool.string_at(cd.data_idx)?.decode_into(mut str_buf[0u64..512u64])?
+                    acc = acc * 31u64 + n
+                }
+            },
+        }
+    }
+    (el_count, attr_count, acc)
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_arsc_walk(data: [u8]) -> (u64, u64, u64) fails { AbxmlError } {
+    let arsc: ArscView = ArscView.open(data)?
+    let gpool: StringPoolView = arsc.global_strings()
+    let buf: [u8; 512] = [0u8; 512]
+    let acc: u64 = arsc.package_count().to_u64() * 31u64 + gpool.len().to_u64()
+    let simple_cnt: u64 = 0u64
+    let complex_cnt: u64 = 0u64
+
+    let pit: PackageIter = arsc.packages()
+    loop {
+        let .Some(pkg) = pit.next()? else { break }
+        let pname_len: u64 = pkg.decode_name_into(mut buf[0u64..512u64])?
+        acc = acc * 31u64 + pkg.id.to_u64() + pname_len
+
+        let tsit: PackageTypeSpecIter = pkg.type_specs()
+        loop {
+            let .Some(ts) = tsit.next()? else { break }
+            acc = acc * 31u64 + ts.type_id.to_u64() + ts.entry_count.to_u64()
+            if ts.entry_count > 0u32 {
+                acc = acc * 31u64 + ts.flag_at(0u32)?.to_u64()
+            }
+        }
+
+        let tit: PackageTypeIter = pkg.types()
+        loop {
+            let .Some(tc) = tit.next()? else { break }
+            let eit: TypeEntryIter = tc.entries()
+            loop {
+                let .Some(ev) = eit.next()? else { break }
+                let rid: u32 = make_res_id(pkg.package_id(), tc.type_id, ev.entry_id())
+                if arsc.format_resource_name_into(rid, mut buf[0u64..512u64])? is .Some(rn) {
+                    acc = acc * 31u64 + rn
+                }
+                match ev {
+                    .Simple(s) => {
+                        simple_cnt += 1u64
+                        if s.value.kind() == .String {
+                            let slen: u64 = gpool.string_at(s.value.data)?.decode_into(mut buf[0u64..512u64])?
+                            acc = acc * 31u64 + slen
+                        } else {
+                            let vlen: u64 = s.value.format_scalar_into(mut buf[0u64..512u64])?
+                            acc = acc * 31u64 + vlen
+                        }
+                    },
+                    .Complex(c) => {
+                        complex_cnt += 1u64
+                        acc = acc * 31u64 + c.parent.to_u64() + c.count.to_u64()
+                        let mit: ResTableMapIter = c.items()
+                        loop {
+                            let .Some(item) = mit.next() else { break }
+                            acc = acc * 31u64 + item.name.to_u64() + item.value.data.to_u64()
+                        }
+                    },
+                }
+            }
+        }
+    }
+    (simple_cnt, complex_cnt, acc)
+}
+
+test "zero_alloc_proof_axml_utf8_and_utf16_with_arsc_resolution" {
+    let arsc_raw: Vec<u8> = build_sample_arsc(true)?
+    let axml8_raw: Vec<u8> = build_sample_manifest(true)?
+    let axml16_raw: Vec<u8> = build_sample_manifest(false)?
+
+    let arsc: ArscView = ArscView.open(arsc_raw.view_of())?
+    let (e8, a8, acc8): (u64, u64, u64) = zero_alloc_axml_walk(axml8_raw.view_of(), .Some(arsc))?
+    let (e16, a16, acc16): (u64, u64, u64) = zero_alloc_axml_walk(axml16_raw.view_of(), .Some(arsc))?
+    assert e8 == 4u64 && a8 == 10u64
+    assert e16 == 4u64 && a16 == 10u64
+    assert acc8 == acc16
+}
+
+test "zero_alloc_proof_arsc_full_table_and_sparse_walk" {
+    let arsc8_raw: Vec<u8> = build_sample_arsc(true)?
+    let arsc16_raw: Vec<u8> = build_sample_arsc(false)?
+
+    let (s8, c8, acc8): (u64, u64, u64) = zero_alloc_arsc_walk(arsc8_raw.view_of())?
+    let (s16, c16, acc16): (u64, u64, u64) = zero_alloc_arsc_walk(arsc16_raw.view_of())?
+    assert s8 == 8u64 && c8 == 1u64
+    assert s16 == 8u64 && c16 == 1u64
+    assert acc8 == acc16
+}
+
+test "zero_alloc_proof_large_layout_and_manifest_stress" {
+    // Generate a 120-element layout with 600 typed attributes and prove 0 heap allocations.
+    let w: AxmlWriter = AxmlWriter.new()
+    w.start_namespace("android", ANDROID_NAMESPACE_URI, 1u32)
+    w.start_element(.None, "LinearLayout", [
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "id", value: .Reference(0x7f04_0001u32) },
+        AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "padding", value: .Dimension(complex_encode(16i32, 0u8, COMPLEX_UNIT_DIP)) },
+    ], 2u32)
+    let i: u32 = 0u32
+    while i < 120u32 {
+        w.start_element(.None, "TextView", [
+            AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "text", value: .String("Item payload text") },
+            AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "textSize", value: .Dimension(complex_encode((12u32 + (i % 8u32)).to_i32(), 0u8, COMPLEX_UNIT_SP)) },
+            AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "textColor", value: .ColorArgb8(0xff22_3344u32 + i) },
+            AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "maxLines", value: .IntDec((1u32 + (i % 4u32)).to_i32()) },
+            AxmlAttrSpec { ns_uri: .Some(ANDROID_NAMESPACE_URI), name: "enabled", value: .Boolean((i & 1u32) == 0u32) },
+        ], 3u32 + i)
+        w.end_element(.None, "TextView", 3u32 + i)
+        i += 1u32
+    }
+    w.end_element(.None, "LinearLayout", 130u32)
+    w.end_namespace("android", ANDROID_NAMESPACE_URI, 130u32)
+    let raw: Vec<u8> = w.finish()?
+
+    let arsc_raw: Vec<u8> = build_sample_arsc(true)?
+    let arsc: ArscView = ArscView.open(arsc_raw.view_of())?
+    let (els, attrs, _): (u64, u64, u64) = zero_alloc_axml_walk(raw.view_of(), .Some(arsc))?
+    assert els == 121u64
+    assert attrs == 602u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_ascii_str(mut t: std.Tape, max_len: u64) -> str {
+    let len: u64 = t.pick(max_len + 1u64)
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < len {
+        let ch: u8 = 'a' + t.pick(26u64).to_u8()
+        if ch < 128u8 {
+            out.push_byte(ch)
+        }
+        i += 1u64
+    }
+    out
+}
+
+test "prop_string_pool_roundtrip_utf8_and_utf16" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let use_utf8: bool = t.pick(2u64) == 1u64
+    let count: u64 = t.pick(12u64) + 1u64
+    let b: StringPoolBuilder = if use_utf8 { StringPoolBuilder.new_utf8() } else { StringPoolBuilder.new_utf16() }
+    let expected: Vec<str> = Vec.with_capacity<str>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let s: str = if i == 0u64 && t.pick(4u64) == 0u64 {
+            // Occasionally test >127 byte string to hit 2-byte UTF-8 length prefix.
+            let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(140u64)
+            let k: u64 = 0u64
+            while k < 140u64 {
+                big.push_byte('a' + ((k + i) % 26u64).to_u8())
+                k += 1u64
+            }
+            big.to_str()?
+        } else {
+            tape_ascii_str(mut t, 24u64)
+        }
+        let _ = b.push_raw(s)
+        expected.push(move s)
+        i += 1u64
+    }
+    let raw: Vec<u8> = b.finish()?
+    let pool: StringPoolView = StringPoolView.parse(raw.view_of())?
+    assert pool.len() == count.to_u32()
+    assert pool.is_utf8() == use_utf8
+    let j: u64 = 0u64
+    while j < count {
+        assert pool.get_str(j.to_u32())? == expected[j]
+        assert pool.string_at(j.to_u32())?.equals_str(expected[j])
+        j += 1u64
+    }
+}
+
+test "prop_complex_value_encode_decode_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Signed 24-bit mantissa in [-8_388_608, 8_388_607].
+    let u24: u32 = t.pick(0x0100_0000u64).to_u32()
+    let mantissa: i32 = if u24 >= 0x0080_0000u32 {
+        (u24 | 0xFF00_0000u32).to_i32()
+    } else {
+        u24.to_i32()
+    }
+    let radix: u8 = t.pick(4u64).to_u8()
+    let unit: u8 = t.pick(6u64).to_u8()
+    let raw: u32 = complex_encode(mantissa, radix, unit)
+    let dec: ComplexValue = ComplexValue.decode(raw)
+    assert dec.mantissa == mantissa
+    assert dec.radix == radix
+    assert dec.unit == unit
+}
+
+test "prop_axml_writer_reader_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let use_utf8: bool = t.pick(2u64) == 1u64
+    let w: AxmlWriter = if use_utf8 { AxmlWriter.new() } else { AxmlWriter.new_utf16() }
+    let child_cnt: u64 = t.pick(8u64) + 1u64
+    w.start_element(.None, "root", [
+        AxmlAttrSpec { ns_uri: .None, name: "count", value: .IntDec(child_cnt.to_i32()) },
+    ], 1u32)
+    let i: u64 = 0u64
+    while i < child_cnt {
+        let v_dec: i32 = t.pick(10000u64).to_i32() - 5000i32
+        let v_hex: u32 = t.pick(0xFFFF_FFFFu64).to_u32()
+        let v_bool: bool = t.pick(2u64) == 1u64
+        let v_dim: u32 = complex_encode((t.pick(500u64) + 1u64).to_i32(), 0u8, t.pick(6u64).to_u8())
+        let label: str = tape_ascii_str(mut t, 16u64)
+        w.start_element(.None, "item", [
+            AxmlAttrSpec { ns_uri: .None, name: "label", value: .String(move label) },
+            AxmlAttrSpec { ns_uri: .None, name: "n", value: .IntDec(v_dec) },
+            AxmlAttrSpec { ns_uri: .None, name: "mask", value: .IntHex(v_hex) },
+            AxmlAttrSpec { ns_uri: .None, name: "flag", value: .Boolean(v_bool) },
+            AxmlAttrSpec { ns_uri: .None, name: "size", value: .Dimension(v_dim) },
+        ], (2u64 + i).to_u32())
+        w.end_element(.None, "item", (2u64 + i).to_u32())
+        i += 1u64
+    }
+    w.end_element(.None, "root", 99u32)
+
+    let raw: Vec<u8> = w.finish()?
+    let (els, attrs, _): (u64, u64, u64) = zero_alloc_axml_walk(raw.view_of(), .None)?
+    assert els == 1u64 + child_cnt
+    assert attrs == 1u64 + child_cnt * 5u64
+    let xml: str = axml_to_xml(raw.view_of())?
+    assert xml.contains("<root count=")
+    assert xml.contains("</root>")
+}
+
+test "prop_arsc_writer_reader_dense_and_sparse_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let sparse: bool = t.pick(2u64) == 1u64
+    let use_utf8: bool = t.pick(2u64) == 1u64
+    let n: u64 = t.pick(10u64) + 1u64
+    let entries: Vec<ArscEntrySpec> = Vec.with_capacity<ArscEntrySpec>(n)
+    let present: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 && t.pick(3u64) == 0u64 {
+            entries.push(.NoEntry)
+        } else {
+            let k: str = "k_${i}"
+            let v: i32 = t.pick(1000u64).to_i32()
+            entries.push(.Simple { key: move k, flags: 0u16, value: .IntDec(v) })
+            present += 1u64
+        }
+        i += 1u64
+    }
+    let w: ArscWriter = if use_utf8 { ArscWriter.new() } else { ArscWriter.new_utf16() }
+    w.add_package(ArscPackageSpec {
+        id: 0x7fu32,
+        name: "com.example.prop",
+        types: [
+            ArscTypeSpec {
+                type_id: 1u8,
+                name: "integer",
+                spec_flags: [],
+                configs: [
+                    TypeConfigSpec {
+                        config: ResTableConfig.default_config(),
+                        sparse,
+                        entries: move entries,
+                    },
+                ],
+            },
+        ],
+    })
+    let raw: Vec<u8> = w.finish()?
+    let (s_cnt, c_cnt, _): (u64, u64, u64) = zero_alloc_arsc_walk(raw.view_of())?
+    assert s_cnt == present
+    assert c_cnt == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// 3. Prefix Truncation & Zero-Trap Mutation / Fuzz Resilience Tests
+// ---------------------------------------------------------------------------
+
+test "prefix_truncation_never_traps_on_axml_and_arsc" {
+    let axml_raw: Vec<u8> = build_sample_manifest(true)?
+    let len_a: u64 = axml_raw.len()
+    let i: u64 = 0u64
+    while i < len_a {
+        let res: Result<(u64, u64, u64), AbxmlError> = try zero_alloc_axml_walk(axml_raw.view_of()[0u64..i], .None)
+        assert res.is_err()
+        i += 1u64
+    }
+
+    let arsc_raw: Vec<u8> = build_sample_arsc(true)?
+    let len_r: u64 = arsc_raw.len()
+    let j: u64 = 0u64
+    while j < len_r {
+        let res: Result<(u64, u64, u64), AbxmlError> = try zero_alloc_arsc_walk(arsc_raw.view_of()[0u64..j])
+        assert res.is_err()
+        j += 1u64
+    }
+}
+
+test "fuzz_mutated_axml_and_arsc_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let axml_raw: Vec<u8> = build_sample_manifest(true)?
+    let mutations: u64 = t.pick(8u64) + 1u64
+    let m: u64 = 0u64
+    while m < mutations {
+        let pos: u64 = t.pick(axml_raw.len())
+        axml_raw[pos] = t.pick(256u64).to_u8()
+        m += 1u64
+    }
+    let _ = try zero_alloc_axml_walk(axml_raw.view_of(), .None)
+    let _ = try axml_to_xml(axml_raw.view_of())
+
+    let arsc_raw: Vec<u8> = build_sample_arsc(true)?
+    let m2: u64 = 0u64
+    while m2 < mutations {
+        let pos: u64 = t.pick(arsc_raw.len())
+        arsc_raw[pos] = t.pick(256u64).to_u8()
+        m2 += 1u64
+    }
+    let _ = try zero_alloc_arsc_walk(arsc_raw.view_of())
+}
+
+test "fuzz_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n: u64 = t.pick(96u64)
+    let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        raw.push(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let r1: Result<StringPoolView, AbxmlError> = try StringPoolView.parse(raw.view_of())
+    let r2: Result<ResourceMapView, AbxmlError> = try ResourceMapView.parse(raw.view_of())
+    let r3: Result<(u64, u64, u64), AbxmlError> = try zero_alloc_axml_walk(raw.view_of(), .None)
+    let r4: Result<(u64, u64, u64), AbxmlError> = try zero_alloc_arsc_walk(raw.view_of())
+    assert r1.is_ok() || r1.is_err()
+    assert r2.is_ok() || r2.is_err()
+    assert r3.is_ok() || r3.is_err()
+    assert r4.is_ok() || r4.is_err()
+}

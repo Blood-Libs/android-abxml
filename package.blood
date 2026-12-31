@@ -1,0 +1,11 @@
+/// Pure Blood zero-allocation binary codec for Android AOSP compiled resources:
+/// Android Binary XML (`AXML`, `AndroidManifest.xml`, `res/layout/*.xml`) and
+/// Android Compiled Resource Tables (`resources.arsc`), plus canonical round-trip writers.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, compatible with
+/// native LLVM targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "android_abxml"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
