@@ -1,0 +1,27 @@
+# android-abxml (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Android Binary XML (AXML) & resources.arsc codec: UTF-8/UTF-16LE string pools, dense/sparse/bag ARSC entries, @0x7f resource resolution & zero-alloc iterators/writers
+
+- Version: v0.1.0
+- Package name: android_abxml
+- Install: `blood pkg add github:Blood-Libs/android-abxml@v0.1.0 --name android_abxml`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Systems, Binaries & Infra
+- Repository: https://github.com/Blood-Libs/android-abxml
+- Docs: https://blood-libs.github.io/android-abxml/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.678 ms vs Rust 1.195 ms (1.76x Rust/Blood)
+- WASM32: Blood 0.859 ms vs Rust 1.521 ms
+- Native ELF: Blood 214.1 KiB vs Rust 720.2 KiB (-70%)
+- Peak RSS: Blood 1920 KiB vs Rust 2928 KiB (-34%)
+
+## Modules (6 source files, 5772 LOC, 25 pub fn)
+- `arsc.blood` (1207 LOC, 4 pub fn, 25 pub types)
+- `axml.blood` (733 LOC, 3 pub fn, 10 pub types)
+- `chunks.blood` (206 LOC, 0 pub fn, 4 pub types)
+- `error.blood` (759 LOC, 16 pub fn, 77 pub types)
+- `string_pool.blood` (724 LOC, 1 pub fn, 8 pub types)
+- `writer.blood` (932 LOC, 1 pub fn, 12 pub types)
