@@ -1,8 +1,18 @@
 # `android_abxml`
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/android-abxml@v0.1.0 --name android_abxml` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/android-abxml/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/android-abxml/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-apache2.svg" alt="Apache-2.0"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/android-abxml@v0.1.0 --name android_abxml`
+> **Docs & Benchmarks:** [blood-libs.github.io/android-abxml/](https://blood-libs.github.io/android-abxml/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Parsers, Queries & Languages
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.678 ms | 1.195 ms | **Blood 1.76× faster** |
+| WASM32 `Oz` gz | 35.5 KiB | 96.9 KiB | -63% |
+| Native ELF / RSS | 214.1 KiB / 1920 KiB | 720.2 KiB / 2928 KiB | -70% ELF |
+| LLVM Tests | 38/38 passed (1.14s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Pure Blood `v0.0.26` zero-allocation binary codec and canonical writer for the Android AOSP compiled resource formats: **Android Binary XML (`AXML`, `AndroidManifest.xml`, `res/layout/*.xml`)** and **Android Compiled Resource Tables (`resources.arsc`)**.
 
